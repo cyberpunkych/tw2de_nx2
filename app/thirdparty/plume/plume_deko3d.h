@@ -12,7 +12,13 @@
 
 #include "plume_render_interface.h"
 
+#if defined(__SWITCH2__) && defined(PLUME_DEKO3D_HEADER)
+// deko3d.h is installed only under libnx/include. That directory is kept off the
+// include path so switch.h still comes from libounce.
+#include PLUME_DEKO3D_HEADER
+#else
 #include <deko3d.h>
+#endif
 
 #include <array>
 #include <atomic>

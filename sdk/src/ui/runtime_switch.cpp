@@ -24,6 +24,8 @@
 
 #include <switch.h>
 
+#include <rex/switch_boot_log.h>
+
 extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump* ctx, u64 stack,
                                   u64 pc);
 
@@ -51,13 +53,16 @@ namespace {
     }
     std::free(demangled);
   }
+  RexSwitchBootLog(reason);
   RexSwitchCrashLog(reason, nullptr, reinterpret_cast<u64>(__builtin_frame_address(0)),
                     reinterpret_cast<u64>(__builtin_return_address(0)));
+  RexSwitchBootLog("std::terminate crash log written, calling diagAbortWithResult");
   diagAbortWithResult(MAKERESULT(Module_Libnx, 104));
 }
 
 __attribute__((constructor(101))) void RexSwitchInstallTerminate() {
   std::set_terminate(RexSwitchTerminate);
+  RexSwitchBootLog("constructor 101: terminate handler installed");
 }
 
 }  // namespace
@@ -96,6 +101,11 @@ u32 __nx_applet_type = AppletType_Application;
  */
 size_t __nx_heap_size = 1024ull * 1024 * 1024;  /* see below */
 
+/* Read by RexGmInit after the SD log is available. Heap setup runs before that. */
+size_t g_rex_switch_heap_bytes = 0;
+u32 g_rex_switch_heap_grow_result = 0;
+u32 g_rex_switch_heap_override = 0;
+
 /*
  * tw2de (2026-10-17): libnx's heap setup (4.12, the same steps), but without a loader the heap is the larger of
  * __nx_heap_size and all the memory available (what libnx takes when __nx_heap_size is 0). A console always starts the
@@ -109,23 +119,49 @@ void __libnx_initheap(void) {
   if (envHasHeapOverride()) {
     addr = envGetHeapOverrideAddr();
     size = envGetHeapOverrideSize();
+    g_rex_switch_heap_override = 1;
+#if defined(__SWITCH2__)
+    // The software guest arena is 0xC0001000 bytes and is allocated from this
+    // heap. The loader heap is not always large enough for that arena plus the
+    // rest of the runtime, so ask for more before malloc starts.
+    const size_t want =
+        (0xC0001000ull + (1024ull << 20) + 0x1FFFFFull) & ~size_t(0x1FFFFF);
+    if (size < want) {
+      void* grown = nullptr;
+      const Result rc = svcSetHeapSize(&grown, want);
+      g_rex_switch_heap_grow_result = rc;
+      if (R_SUCCEEDED(rc) && grown) {
+        addr = grown;
+        size = want;
+      }
+    }
+#endif
   } else {
     u64 available = 0, used = 0;
     svcGetInfo(&available, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     if (available > used + 0x200000) size = (available - used - 0x200000) & ~size_t(0x1FFFFF);
     if (size < __nx_heap_size) size = __nx_heap_size;
+#if defined(__SWITCH2__)
+    const size_t want =
+        (0xC0001000ull + (1024ull << 20) + 0x1FFFFFull) & ~size_t(0x1FFFFF);
+    if (size < want && available > used + want) size = want;
+#endif
     Result rc = svcSetHeapSize(&addr, size);
     if (R_FAILED(rc) && size != __nx_heap_size) {
       size = __nx_heap_size;
       rc = svcSetHeapSize(&addr, size);
     }
-    if (R_FAILED(rc)) diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
+    if (R_FAILED(rc)) {
+      /* SD is not mounted yet: this abort cannot write the card. */
+      diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
+    }
   }
   extern char* fake_heap_start;
   extern char* fake_heap_end;
   fake_heap_start = static_cast<char*>(addr);
   fake_heap_end = static_cast<char*>(addr) + size;
+  g_rex_switch_heap_bytes = size;
 }
 
 /*

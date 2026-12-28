@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <vector>
+#include <cstring>
 
 #include <plume_render_interface.h>
 
@@ -20,10 +22,16 @@
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/compile_notice.h"  // tw2de (2026-10-22)
 #include "renut_engine/gpu/backend/achievement_popup.h"
+#if defined(__SWITCH2__)
+#include <memory>
+#include "renut_engine/gpu/backend/fps_overlay_image.h"
+REXCVAR_DECLARE(bool, tw2de_fps_overlay);
+#endif
 #include <cmath>  // tw2de (2026-10-23)
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"  // tw2de (2026-11-07): Output1080p
+#include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
@@ -33,6 +41,9 @@
 #include "renut_engine/gpu/tw2de_renut_capture.h"
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // tw2de: tw2de_renut_capture_raw's format check
+#endif
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
 #endif
 
 // tw2de (2026-10-17, deko3d renderer tests): the captures copy the game's frame texture as it is (4-byte formats only,
@@ -74,6 +85,14 @@ REXCVAR_DEFINE_INT32(tw2de_diag_dump_threads_at, 0, "Game/Diagnostics",
                      "Diagnostic (2026-11-07): every thread's stack into rex_stall.log at this many seconds after the "
                      "first present, and every 10 s after it, 4 times (0 off): what a loading screen that never ends waits on")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+#if defined(__SWITCH__)
+uint64_t Tw2deCopyMovieRgba(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height);
+#endif
+
+#if defined(__SWITCH__)
+extern "C" void Tw2deLogMenuPresentStateLocked();
+#endif
 
 namespace renut::gpu {
 
@@ -214,7 +233,19 @@ void PrepareGameGammaLocked(VideoState &s) {
     }
     g_gamma.uploaded = version;
   }
+  // Switch 2 scan-out samples this ramp through present_ps. A failed float-texture
+  // fetch returns 0 and paints the frame black even when the front buffer was written.
+  // Leave the ramp uploaded, and let scan-out use the sampled colour directly.
+#if defined(__SWITCH__)
+  g_gamma.param = 0.0f;
+  static bool logged_skip = false;
+  if (!logged_skip) {
+    logged_skip = true;
+    RexSwitchBootLogf("scan-out gamma ramp skipped slot=%u", g_gamma.slot);
+  }
+#else
   g_gamma.param = std::bit_cast<float>(g_gamma.slot);  // the slot's bits (present_ps.hlsl); never 0, a dynamic slot
+#endif
 }
 
 void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uint32_t out_h) {
@@ -258,6 +289,15 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   push.scale[1] = frame_v * fit.visible[1];
   push.translate[0] = frame_u * (1.0f - fit.visible[0]) * 0.5f;
   push.translate[1] = frame_v * (1.0f - fit.visible[1]) * 0.5f;
+#if defined(__SWITCH__) && defined(PLUME_SWITCH_OUNCEVK)
+  // OunceVK uses Vulkan NDC, where Y+ is the bottom of the swapchain. The
+  // present shader puts texture V=0 on that edge, so a top-first movie upload
+  // is shown upside down. Switch 1 deko3d keeps the unflipped coordinates.
+  if (image.flip_v) {
+    push.translate[1] += push.scale[1];
+    push.scale[1] = -push.scale[1];
+  }
+#endif
   push.texture_index = image.descriptor;
   push.sampler_index = kLinearClampSamplerSlot;
   push.param0 = image.gamma > 0.0f ? image.gamma : s.output_gamma;
@@ -286,7 +326,7 @@ struct FrameCapture {
 FrameCapture g_capture;
 
 // The present pipeline's format (kSwapChainFormat in video.cpp).
-constexpr plume::RenderFormat kCaptureFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+constexpr plume::RenderFormat kCaptureFormat = kSwapChainFormat;
 
 bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawImage &out) {
   const uint32_t w = image.source_width ? image.source_width : image.width;
@@ -376,7 +416,8 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
     uint8_t *dest = out.data.data() + size_t(y) * w * 4;
     // B G R A -> R G B X; a raw RGBA frame texture is in order already (before 2026-10-17 it was swapped too: every
     // raw capture of the Ryujinx runs had red and blue exchanged, the screen itself did not).
-    const uint32_t r = raw_rgba ? 0 : 2, b = raw_rgba ? 2 : 0;
+    const bool capture_rgba = raw_rgba || kCaptureFormat == plume::RenderFormat::R8G8B8A8_UNORM;
+    const uint32_t r = capture_rgba ? 0 : 2, b = capture_rgba ? 2 : 0;
     for (uint32_t x = 0; x < w; ++x) {
       dest[x * 4 + 0] = row[x * 4 + r];
       dest[x * 4 + 1] = row[x * 4 + 1];
@@ -390,6 +431,10 @@ bool CaptureFrameLocked(VideoState &s, const PresentImage &image, rex::ui::RawIm
 
 // From PresentLocked: one relaxed load when nobody asked.
 void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
   FrameCapture &c = g_capture;
   const uint64_t requested = c.requested.load(std::memory_order_acquire);
   if (requested == c.served_render || !image || !image->texture || image->descriptor == kInvalidDescriptor)
@@ -406,12 +451,661 @@ void ServeCaptureLocked(VideoState &s, const PresentImage *image) {
   c.cv.notify_all();
 }
 
+#if defined(__SWITCH__)
+// First presents show a solid host texture through the same scan-out shader as the
+// front buffer. A visible colour means that path can reach the display.
+struct DiagSolid {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+  uint32_t slot = kInvalidDescriptor;
+  bool uploaded = false;
+};
+DiagSolid g_diag_solid;
+
+bool DiagSolidImageLocked(VideoState &s, PresentImage &out, uint32_t present_n) {
+  if (present_n > 180)
+    return false;
+  if (!Video::EnsureCommandListLocked())
+    return false;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+  if (!g_diag_solid.texture) {
+    g_diag_solid.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(4, 4, 1, kFormat));
+    if (!g_diag_solid.texture)
+      return false;
+    g_diag_solid.view = g_diag_solid.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    g_diag_solid.slot = g_diag_solid.view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (g_diag_solid.slot == kInvalidDescriptor)
+      return false;
+    Video::SetTextureSlotLocked(g_diag_solid.slot, g_diag_solid.texture.get(), g_diag_solid.view.get());
+  }
+  if (!g_diag_solid.uploaded) {
+    UploadAllocation staging = s.uploads[s.frame].Allocate(256, 512);
+    if (!staging)
+      return false;
+    auto *texels = static_cast<uint8_t *>(staging.cpu);
+    for (uint32_t i = 0; i < 16; ++i) {
+      texels[i * 4 + 0] = 0xFF;
+      texels[i * 4 + 1] = 0x40;
+      texels[i * 4 + 2] = 0x00;
+      texels[i * 4 + 3] = 0xFF;
+    }
+    plume::RenderCommandList *cmd = s.command_list;
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderTextureBarrier(g_diag_solid.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g_diag_solid.texture.get(), 0, 0),
+                           plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, 4, 4, 1, 4,
+                                                                             staging.ref.offset),
+                           0, 0, 0, nullptr);
+    g_diag_solid.layout = plume::RenderTextureLayout::COPY_DEST;
+    g_diag_solid.uploaded = true;
+  }
+  out.texture = g_diag_solid.texture.get();
+  out.layout = &g_diag_solid.layout;
+  out.descriptor = g_diag_solid.slot;
+  out.width = 4;
+  out.height = 4;
+  out.source_width = 4;
+  out.source_height = 4;
+  out.gamma = 1.0f;
+  return true;
+}
+#endif
+
+#if defined(__SWITCH__)
+// The R8 movie texture was filled and scanned out, and the panel stayed black.
+// Upload the decoded picture as RGBA, the format the orange scan-out already showed.
+struct DiagMovieRgba {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+  uint32_t slot = kInvalidDescriptor;
+  uint32_t width = 0, height = 0;
+  uint64_t uploaded_gen = 0;
+};
+DiagMovieRgba g_diag_movie_rgba;
+
+extern "C" int Tw2deMenuReached();
+extern "C" void Tw2deArmMenuDiag();
+extern "C" int Tw2deMenuDiagArmed();
+extern "C" int Tw2deMenuDiagWindow();
+extern "C" uint32_t Tw2deMenuASeq();
+extern "C" uint32_t Tw2deMenuTextDraws();
+extern "C" u32 Tw2deMenuTextMask();
+extern "C" u32 Tw2deMenuTextRt();
+extern "C" u32 Tw2deMenuTextPsNonzero();
+extern "C" float Tw2deMenuTextPsRgb();
+extern "C" float Tw2deMenuTextPsA();
+
+bool g_title_movie_ended = false;
+
+void ArmMenuDiagLocked(const char *why, uint64_t gen) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  if (Tw2deMenuDiagArmed())
+    return;
+  Tw2deArmMenuDiag();
+  RexSwitchBootLogf("menu diag armed: %s gen=%llu", why, (unsigned long long)gen);
+  RGPU_INFO("[renut] menu diag armed: {} gen={}", why, gen);
+}
+
+bool DiagMovieRgbaImageLocked(VideoState &s, PresentImage &out) {
+  static const bool cvar_set = [] {
+    return !REXCVAR_GET(tw2de_renut_diag_show_texture).empty();
+  }();
+  if (cvar_set)
+    return false;
+  if (Tw2deMenuReached()) {
+    static bool logged_menu = false;
+    if (!logged_menu) {
+      logged_menu = true;
+      RexSwitchBootLog("present movie overlay stopped: menu is up");
+      RGPU_INFO("[renut] present movie overlay stopped: menu is up");
+    }
+    return false;
+  }
+  // Fresh decoded movie frames are scanned out from the host RGBA picture
+  // until the main menu starts. The menu items are drawn into the game frame,
+  // so the looping menu movie must not cover that frame. The last frame still
+  // drops after 1.5 s without a new generation.
+  std::vector<uint8_t> rgba;
+  uint32_t width = 0, height = 0;
+  const uint64_t gen = Tw2deCopyMovieRgba(rgba, width, height);
+  if (!gen || !width || !height)
+    return false;
+  // Show the host movie picture only while decoded frames are still arriving.
+  // The last intro frame used to stay on screen, covering the title menu.
+  static uint64_t last_gen = 0;
+  static std::chrono::steady_clock::time_point last_change{};
+  const auto now = std::chrono::steady_clock::now();
+  if (gen != last_gen) {
+    last_gen = gen;
+    last_change = now;
+  }
+  const bool fresh = last_change.time_since_epoch().count() != 0 &&
+                     now - last_change < std::chrono::milliseconds(1500);
+  if (!fresh) {
+    static uint64_t logged_return_gen = 0;
+    if (logged_return_gen != gen) {
+      logged_return_gen = gen;
+      RexSwitchBootLogf("present movie rgba ended gen=%llu; scan-out returns to the game frame",
+                        (unsigned long long)gen);
+      RGPU_INFO("[renut] present movie rgba ended gen={}; scan-out returns to the game frame", gen);
+    }
+    // tw2de_040 never opened WorldChoices.ini, so the menu draw logs never armed.
+    // The first movie end is the title movie in sessions 038-040 (gen=293).
+    g_title_movie_ended = true;
+    ArmMenuDiagLocked("title movie ended", gen);
+    return false;
+  }
+  if (!Video::EnsureCommandListLocked())
+    return false;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+  if (!g_diag_movie_rgba.texture || g_diag_movie_rgba.width != width || g_diag_movie_rgba.height != height) {
+    g_diag_movie_rgba.view.reset();
+    g_diag_movie_rgba.texture.reset();
+    g_diag_movie_rgba.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(width, height, 1, kFormat));
+    if (!g_diag_movie_rgba.texture)
+      return false;
+    g_diag_movie_rgba.texture->setName("tw2de movie rgba");
+    g_diag_movie_rgba.view = g_diag_movie_rgba.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    if (!g_diag_movie_rgba.view)
+      return false;
+    if (g_diag_movie_rgba.slot == kInvalidDescriptor)
+      g_diag_movie_rgba.slot = Video::AllocateTextureSlotLocked();
+    if (g_diag_movie_rgba.slot == kInvalidDescriptor)
+      return false;
+    Video::SetTextureSlotLocked(g_diag_movie_rgba.slot, g_diag_movie_rgba.texture.get(), g_diag_movie_rgba.view.get());
+    g_diag_movie_rgba.width = width;
+    g_diag_movie_rgba.height = height;
+    g_diag_movie_rgba.layout = plume::RenderTextureLayout::UNKNOWN;
+    g_diag_movie_rgba.uploaded_gen = 0;
+  }
+  if (g_diag_movie_rgba.uploaded_gen != gen) {
+    const uint32_t row_bytes = width * 4;
+    const uint32_t row_pitch = (row_bytes + 255u) & ~255u;
+    UploadAllocation staging = s.uploads[s.frame].Allocate(uint64_t(row_pitch) * height, 512);
+    if (!staging)
+      return false;
+    auto *dst = static_cast<uint8_t *>(staging.cpu);
+    for (uint32_t y = 0; y < height; ++y)
+      std::memcpy(dst + size_t(y) * row_pitch, rgba.data() + size_t(y) * row_bytes, row_bytes);
+    plume::RenderCommandList *cmd = s.command_list;
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderTextureBarrier(g_diag_movie_rgba.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g_diag_movie_rgba.texture.get(), 0, 0),
+                           plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, kFormat, width, height, 1,
+                                                                             row_pitch / 4, staging.ref.offset),
+                           0, 0, 0, nullptr);
+    g_diag_movie_rgba.layout = plume::RenderTextureLayout::COPY_DEST;
+    g_diag_movie_rgba.uploaded_gen = gen;
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      RexSwitchBootLogf("present diag movie rgba %ux%u slot=%u gen=%llu rgb=%02X%02X%02X", width, height,
+                        g_diag_movie_rgba.slot, (unsigned long long)gen, rgba[0], rgba[1], rgba[2]);
+      RGPU_INFO("[renut] present diag movie rgba {}x{} slot={} gen={} rgb={:02X}{:02X}{:02X}", width, height,
+                g_diag_movie_rgba.slot, gen, rgba[0], rgba[1], rgba[2]);
+    }
+  }
+  out.texture = g_diag_movie_rgba.texture.get();
+  out.layout = &g_diag_movie_rgba.layout;
+  out.descriptor = g_diag_movie_rgba.slot;
+  out.width = width;
+  out.height = height;
+  out.source_width = width;
+  out.source_height = height;
+  out.gamma = 1.0f;
+  out.flip_v = true;
+  return true;
+}
+
+// The colour surface and the resolve destination are render targets. Scan-out
+// of those images stayed black, while scan-out of a Texture2D without
+// RENDER_TARGET (the orange diagnostic and the movie RGBA picture) was visible.
+// Copy the game frame into such a texture and scan that copy.
+struct GameFrameSample {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+  uint32_t slot = kInvalidDescriptor;
+  uint32_t width = 0, height = 0;
+};
+GameFrameSample g_game_frame_sample;
+
+bool GameFrameSampleImageLocked(VideoState &s, const PresentImage &source, PresentImage &out) {
+  if (!source.texture || !source.width || !source.height)
+    return false;
+  if (!Video::EnsureCommandListLocked())
+    return false;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+  if (!g_game_frame_sample.texture || g_game_frame_sample.width != source.width ||
+      g_game_frame_sample.height != source.height) {
+    g_game_frame_sample.view.reset();
+    g_game_frame_sample.texture.reset();
+    g_game_frame_sample.texture =
+        s.device->createTexture(plume::RenderTextureDesc::Texture2D(source.width, source.height, 1, kFormat));
+    if (!g_game_frame_sample.texture)
+      return false;
+    g_game_frame_sample.texture->setName("tw2de game frame sample");
+    g_game_frame_sample.view =
+        g_game_frame_sample.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+    if (!g_game_frame_sample.view)
+      return false;
+    if (g_game_frame_sample.slot == kInvalidDescriptor)
+      g_game_frame_sample.slot = Video::AllocateTextureSlotLocked();
+    if (g_game_frame_sample.slot == kInvalidDescriptor)
+      return false;
+    Video::SetTextureSlotLocked(g_game_frame_sample.slot, g_game_frame_sample.texture.get(),
+                                g_game_frame_sample.view.get());
+    g_game_frame_sample.width = source.width;
+    g_game_frame_sample.height = source.height;
+    g_game_frame_sample.layout = plume::RenderTextureLayout::UNKNOWN;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  const plume::RenderTextureLayout source_before =
+      source.layout ? *source.layout : plume::RenderTextureLayout::COLOR_WRITE;
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(source.texture, plume::RenderTextureLayout::COPY_SOURCE));
+  if (source.layout)
+    *source.layout = plume::RenderTextureLayout::COPY_SOURCE;
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(g_game_frame_sample.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+  g_game_frame_sample.layout = plume::RenderTextureLayout::COPY_DEST;
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g_game_frame_sample.texture.get(), 0, 0),
+                         plume::RenderTextureCopyLocation::Subresource(source.texture, 0, 0), 0, 0, 0, nullptr);
+  // Leave the source in the layout the next bind expects to transition from.
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(source.texture, source_before == plume::RenderTextureLayout::UNKNOWN
+                                                                ? plume::RenderTextureLayout::COLOR_WRITE
+                                                                : source_before));
+  if (source.layout)
+    *source.layout = source_before == plume::RenderTextureLayout::UNKNOWN ? plume::RenderTextureLayout::COLOR_WRITE
+                                                                         : source_before;
+  out = source;
+  out.texture = g_game_frame_sample.texture.get();
+  out.layout = &g_game_frame_sample.layout;
+  out.descriptor = g_game_frame_sample.slot;
+  // The copy keeps the colour surface's rows, row 0 at the top. OunceVK present
+  // puts texture V=0 on the bottom of the swapchain, the same as the movie RGBA
+  // upload, so the game frame needs that V flip. Switch 1 deko3d does not.
+  out.flip_v = false;
+#if defined(PLUME_SWITCH_OUNCEVK)
+  out.flip_v = true;
+#endif
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    RexSwitchBootLogf("present game frame sample desc=%u %ux%u from desc=%u", g_game_frame_sample.slot, source.width,
+                      source.height, source.descriptor);
+    RexSwitchBootLogf("menu copy path clear=0 desc=%u from desc=%u", g_game_frame_sample.slot, source.descriptor);
+    RGPU_INFO("[renut] present game frame sample desc={} {}x{} from desc={}", g_game_frame_sample.slot, source.width,
+              source.height, source.descriptor);
+  }
+  return true;
+}
+
+// Session tw2de_037 scanned out desc=33 through the menu and logged no pixels.
+// Read that Texture2D with target_readback_cs. The swapchain copy and the
+// guest-image capture both use copyTextureRegion into a buffer, which this
+// Vulkan backend does not implement.
+struct GameFrameCopyDiag {
+  std::unique_ptr<plume::RenderBuffer> output;
+  std::unique_ptr<plume::RenderBuffer> readback;
+  std::unique_ptr<plume::RenderDescriptorSet> set;
+  uint32_t width = 0, height = 0;
+};
+GameFrameCopyDiag g_game_frame_copy_diag;
+
+void DiagGameFrameCopyPixelsLocked(VideoState &s, const PresentImage &image) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  static uint32_t menu_presents = 0;
+  static uint32_t menu_samples = 0;
+  static bool baseline_done = false;
+  static bool logged_fail = false;
+  const bool menu = Tw2deMenuDiagArmed() != 0;
+  bool sample = false;
+  if (menu) {
+    ++menu_presents;
+    static uint32_t seen_a = 0;
+    static uint32_t a_left = 0;
+    const uint32_t aseq = Tw2deMenuASeq();
+    if (aseq != seen_a) {
+      seen_a = aseq;
+      a_left = 4;
+    }
+    // First menu frames, then every 60th present, and a few presents after A
+    // so a brief selection label is on the scanned copy.
+    sample = menu_samples < 8 || a_left > 0 || (menu_presents % 60 == 0 && menu_samples < 120);
+    if (a_left)
+      --a_left;
+  } else if (!baseline_done) {
+    sample = true;
+  }
+  if (!sample || !image.texture || image.descriptor == kInvalidDescriptor || !image.width || !image.height)
+    return;
+  if (menu)
+    ++menu_samples;
+
+  const uint32_t sample_n = menu ? menu_samples : 0;
+  RexSwitchBootLogf("present copy diag begin desc=%u %ux%u menu=%d sample=%u", image.descriptor, image.width,
+                    image.height, menu ? 1 : 0, sample_n);
+
+  if (!s.target_readback_pipeline || !s.target_readback_layout || !s.texture_set ||
+      !Video::EnsureCommandListLocked()) {
+    if (!logged_fail) {
+      logged_fail = true;
+      RexSwitchBootLogf("present copy diag failed desc=%u reason=pipeline", image.descriptor);
+    }
+    return;
+  }
+
+  GameFrameCopyDiag &d = g_game_frame_copy_diag;
+  const uint64_t bytes = uint64_t(image.width) * image.height * 4;
+  if (!d.output || !d.readback || !d.set || d.width != image.width || d.height != image.height) {
+    d.set.reset();
+    d.output.reset();
+    d.readback.reset();
+    d.output = s.device->createBuffer(plume::RenderBufferDesc::DefaultBuffer(bytes, StorageBufferFlags()));
+    d.readback = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(bytes));
+    d.set = detail::CreateTargetReadbackSet(s);
+    d.width = image.width;
+    d.height = image.height;
+  }
+  if (!d.output || !d.readback || !d.set) {
+    if (!logged_fail) {
+      logged_fail = true;
+      RexSwitchBootLogf("present copy diag failed desc=%u reason=buffer", image.descriptor);
+    }
+    return;
+  }
+  d.set->setBuffer(0, d.output.get());
+
+  plume::RenderCommandList *cmd = s.command_list;
+  if (image.layout && *image.layout != plume::RenderTextureLayout::SHADER_READ) {
+    cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                  plume::RenderTextureBarrier(image.texture, plume::RenderTextureLayout::SHADER_READ));
+    *image.layout = plume::RenderTextureLayout::SHADER_READ;
+  }
+  const plume::RenderTextureBarrier read(image.texture, plume::RenderTextureLayout::SHADER_READ);
+  const plume::RenderBufferBarrier write(d.output.get(), plume::RenderBufferAccess::WRITE);
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE, &write, 1, &read, 1);
+  cmd->setComputePipelineLayout(s.target_readback_layout.get());
+  cmd->setPipeline(s.target_readback_pipeline.get());
+  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(d.set.get(), 1);
+  TargetReadbackPush push{};
+  push.texture_index = image.descriptor;
+  push.width = image.width;
+  push.height = image.height;
+  push.scale_numerator = 1;
+  push.scale_denominator = 1;
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch((image.width + 7) / 8, (image.height + 7) / 8, 1);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderBufferBarrier(d.output.get(), plume::RenderBufferAccess::READ));
+  cmd->copyBufferRegion(plume::RenderBufferReference(d.readback.get()),
+                        plume::RenderBufferReference(d.output.get()), bytes);
+  detail::SubmitAndWaitLocked(s);
+
+  const auto *words = static_cast<const uint32_t *>(d.readback->map());
+  if (!words) {
+    if (!logged_fail) {
+      logged_fail = true;
+      RexSwitchBootLogf("present copy diag failed desc=%u reason=map", image.descriptor);
+    }
+    return;
+  }
+
+  // target_readback_cs packs one word as A=255, R, G, B.
+  const uint32_t w = image.width;
+  const uint32_t h = image.height;
+  uint32_t nonblack = 0;
+  uint32_t max_r = 0, max_g = 0, max_b = 0;
+  int32_t min_x = int32_t(w), min_y = int32_t(h), max_x = -1, max_y = -1;
+  uint32_t top = 0, mid = 0, bot = 0;
+  const uint32_t band = h > 48 ? 48 : h;
+  auto channel = [](uint32_t word, uint32_t shift) { return (word >> shift) & 255u; };
+  auto rgb_at = [&](uint32_t x, uint32_t y, uint32_t &r, uint32_t &g, uint32_t &b) {
+    const uint32_t word = words[size_t(y) * w + x];
+    r = channel(word, 8);
+    g = channel(word, 16);
+    b = channel(word, 24);
+  };
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      uint32_t r, g, b;
+      rgb_at(x, y, r, g, b);
+      max_r = std::max(max_r, r);
+      max_g = std::max(max_g, g);
+      max_b = std::max(max_b, b);
+      if (std::max(r, std::max(g, b)) <= 8)
+        continue;
+      ++nonblack;
+      min_x = std::min(min_x, int32_t(x));
+      min_y = std::min(min_y, int32_t(y));
+      max_x = std::max(max_x, int32_t(x));
+      max_y = std::max(max_y, int32_t(y));
+      if (y < band)
+        ++top;
+      else if (y >= h - band)
+        ++bot;
+      else
+        ++mid;
+    }
+  }
+  uint32_t cr = 0, cg = 0, cb = 0, tl_r = 0, tl_g = 0, tl_b = 0, br_r = 0, br_g = 0, br_b = 0;
+  rgb_at(w / 2, h / 2, cr, cg, cb);
+  rgb_at(0, 0, tl_r, tl_g, tl_b);
+  rgb_at(w - 1, h - 1, br_r, br_g, br_b);
+  d.readback->unmap();
+  if (!menu)
+    baseline_done = true;
+
+  const char *kind = "pixels";
+  if (nonblack == 0) {
+    kind = "black";
+  } else {
+    const int32_t bw = max_x - min_x + 1;
+    const int32_t bh = max_y - min_y + 1;
+    const bool thin = bh < 48 || bw < 48;
+    const bool edge_only = mid == 0 && (top != 0 || bot != 0);
+    if (thin || edge_only)
+      kind = "clipped";
+  }
+  RexSwitchBootLogf(
+      "present copy diag desc=%u %ux%u n=%u menu=%d sample=%u kind=%s nonblack=%u max=%u,%u,%u bbox=%d,%d-%d,%d "
+      "top=%u mid=%u bot=%u center=%u,%u,%u corner00=%u,%u,%u corner11=%u,%u,%u",
+      image.descriptor, w, h, menu_presents, menu ? 1 : 0, sample_n, kind, nonblack, max_r, max_g, max_b, min_x,
+      min_y, max_x, max_y, top, mid, bot, cr, cg, cb, tl_r, tl_g, tl_b, br_r, br_g, br_b);
+}
+
+// After menu text draws and before the desc=33 copy: read 44CE5710 with the
+// same compute shader as the copy diagnostic. Image-to-buffer copies are not
+// used; this Vulkan backend does not implement them.
+bool g_menu_solid_done = false;
+
+void DiagMenuTargetReadbackLocked(VideoState &s, bool after_solid = false) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  static uint32_t samples = 0;
+  static uint32_t solid_samples = 0;
+  static bool logged_fail = false;
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow() || !Tw2deMenuTextDraws())
+    return;
+  static uint32_t menu_presents = 0;
+  if (after_solid) {
+    if (solid_samples)
+      return;
+    ++solid_samples;
+  } else {
+    ++menu_presents;
+    static uint32_t seen_a = 0;
+    static uint32_t a_left = 0;
+    const uint32_t aseq = Tw2deMenuASeq();
+    if (aseq != seen_a) {
+      seen_a = aseq;
+      a_left = 4;
+    }
+    // First menu frames, then every 60th present, and a few presents after A
+    // so a brief selection label is on 44CE5710.
+    if (!(samples < 8 || a_left > 0 || (menu_presents % 60 == 0 && samples < 48)))
+      return;
+    if (a_left)
+      --a_left;
+    ++samples;
+  }
+
+  const u32 va = 0x44CE5710u;
+  HostSurface *surface = FindHostSurfaceLocked(va);
+  const u32 mask = Tw2deMenuTextMask();
+  const u32 text_rt = Tw2deMenuTextRt();
+  const u32 ps_nonzero = Tw2deMenuTextPsNonzero();
+  if (!surface || surface->depth || !surface->texture) {
+    RexSwitchBootLogf(
+        "%s n=%u va=%08X found=0 mask=%04X text_rt=%08X ps_nonzero=%u ps_rgb=%.4f ps_a=%.4f post_solid=%d",
+        after_solid ? "menu solid readback" : "menu rt readback", after_solid ? solid_samples : samples, va, mask,
+        text_rt, ps_nonzero, Tw2deMenuTextPsRgb(), Tw2deMenuTextPsA(), g_menu_solid_done ? 1 : 0);
+    return;
+  }
+
+  const uint32_t width = surface->width;
+  const uint32_t height = surface->height;
+  if (!s.target_readback_pipeline || !s.target_readback_layout || !s.texture_set || !width || !height ||
+      !Video::EnsureCommandListLocked()) {
+    if (!logged_fail) {
+      logged_fail = true;
+      RexSwitchBootLogf("menu rt readback failed va=%08X reason=pipeline", va);
+    }
+    return;
+  }
+
+  const uint32_t slot = SurfaceSampleSlotLocked(surface);
+  if (slot == kInvalidDescriptor) {
+    RexSwitchBootLogf("menu rt readback failed va=%08X reason=slot fmt=%u format_word=%08X", va, u32(surface->format),
+                      surface->format_word);
+    return;
+  }
+
+  GameFrameCopyDiag &d = g_game_frame_copy_diag;
+  const uint64_t bytes = uint64_t(width) * height * 4;
+  if (!d.output || !d.readback || !d.set || d.width != width || d.height != height) {
+    d.set.reset();
+    d.output.reset();
+    d.readback.reset();
+    d.output = s.device->createBuffer(plume::RenderBufferDesc::DefaultBuffer(bytes, StorageBufferFlags()));
+    d.readback = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(bytes));
+    d.set = detail::CreateTargetReadbackSet(s);
+    d.width = width;
+    d.height = height;
+  }
+  if (!d.output || !d.readback || !d.set) {
+    if (!logged_fail) {
+      logged_fail = true;
+      RexSwitchBootLogf("menu rt readback failed va=%08X reason=buffer", va);
+    }
+    return;
+  }
+  d.set->setBuffer(0, d.output.get());
+
+  const plume::RenderTextureLayout before = surface->layout;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  plume::RenderCommandList *cmd = s.command_list;
+  const plume::RenderTextureBarrier read(surface->texture.get(), plume::RenderTextureLayout::SHADER_READ);
+  const plume::RenderBufferBarrier write(d.output.get(), plume::RenderBufferAccess::WRITE);
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE, &write, 1, &read, 1);
+  cmd->setComputePipelineLayout(s.target_readback_layout.get());
+  cmd->setPipeline(s.target_readback_pipeline.get());
+  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(d.set.get(), 1);
+  TargetReadbackPush push{};
+  push.texture_index = slot;
+  push.width = width;
+  push.height = height;
+  push.scale_numerator = surface->scale.Numerator();
+  push.scale_denominator = surface->scale.Denominator();
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch((width + 7) / 8, (height + 7) / 8, 1);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderBufferBarrier(d.output.get(), plume::RenderBufferAccess::READ));
+  cmd->copyBufferRegion(plume::RenderBufferReference(d.readback.get()),
+                        plume::RenderBufferReference(d.output.get()), bytes);
+  detail::SubmitAndWaitLocked(s);
+  TransitionSurfaceLocked(surface, before == plume::RenderTextureLayout::UNKNOWN
+                                       ? plume::RenderTextureLayout::COLOR_WRITE
+                                       : before);
+
+  const auto *words = static_cast<const uint32_t *>(d.readback->map());
+  if (!words) {
+    if (!logged_fail) {
+      logged_fail = true;
+      RexSwitchBootLogf("menu rt readback failed va=%08X reason=map", va);
+    }
+    return;
+  }
+
+  uint32_t nonzero = 0;
+  uint32_t max_r = 0, max_g = 0, max_b = 0;
+  int32_t min_x = int32_t(width), min_y = int32_t(height), max_x = -1, max_y = -1;
+  auto channel = [](uint32_t word, uint32_t shift) { return (word >> shift) & 255u; };
+  for (uint32_t y = 0; y < height; ++y) {
+    for (uint32_t x = 0; x < width; ++x) {
+      const uint32_t word = words[size_t(y) * width + x];
+      const uint32_t r = channel(word, 8);
+      const uint32_t g = channel(word, 16);
+      const uint32_t b = channel(word, 24);
+      max_r = std::max(max_r, r);
+      max_g = std::max(max_g, g);
+      max_b = std::max(max_b, b);
+      if (r | g | b) {
+        ++nonzero;
+        min_x = std::min(min_x, int32_t(x));
+        min_y = std::min(min_y, int32_t(y));
+        max_x = std::max(max_x, int32_t(x));
+        max_y = std::max(max_y, int32_t(y));
+      }
+    }
+  }
+  d.readback->unmap();
+  RexSwitchBootLogf(
+      "%s n=%u va=%08X found=1 %ux%u fmt=%u format_word=%08X mask=%04X text_rt=%08X "
+      "nonzero=%u max=%u,%u,%u any=%d bbox=%d,%d-%d,%d ps_nonzero=%u ps_rgb=%.4f ps_a=%.4f text_draws=%u slot=%u post_solid=%d",
+      after_solid ? "menu solid readback" : "menu rt readback", after_solid ? solid_samples : samples, va, width,
+      height, u32(surface->format), surface->format_word, mask, text_rt, nonzero, max_r, max_g, max_b, nonzero ? 1 : 0,
+      min_x, min_y, max_x, max_y, ps_nonzero, Tw2deMenuTextPsRgb(), Tw2deMenuTextPsA(), Tw2deMenuTextDraws(), slot,
+      g_menu_solid_done ? 1 : 0);
+}
+
+void DiagMenuSolidWriteLocked(VideoState &s) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  if (g_menu_solid_done || !Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow() || !Tw2deMenuTextDraws())
+    return;
+  g_menu_solid_done = true;
+  const int drew = DrawMenuSolidTargetLocked();
+  RexSwitchBootLogf("menu solid draw va=44CE5710 drew=%d", drew);
+  if (drew)
+    detail::SubmitAndWaitLocked(s);
+  DiagMenuTargetReadbackLocked(s, true);
+}
+#endif
+
 // tw2de_renut_diag_show_texture: the texture to show instead of the frame, when it has a 2D host texture and slot.
 bool DiagTextureImageLocked(PresentImage &out) {
-  static const u32 va = [] {
+  static const u32 cvar_va = [] {
     const std::string v = REXCVAR_GET(tw2de_renut_diag_show_texture);
     return v.empty() ? 0u : u32(std::strtoul(v.c_str(), nullptr, 16));
   }();
+  u32 va = cvar_va;
   if (!va)
     return false;
   HostTexture *t = FindHostTextureLocked(va);
@@ -423,9 +1117,101 @@ bool DiagTextureImageLocked(PresentImage &out) {
   out.descriptor = t->slot;
   out.width = t->alloc_width;
   out.height = t->alloc_height;
+  out.source_width = t->width;
+  out.source_height = t->height;
   out.gamma = float(REXCVAR_GET(tw2de_renut_diag_show_gamma));
+  out.flip_v = false;
   return true;
 }
+
+#if defined(__SWITCH2__)
+struct FpsOverlay {
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderTextureView> view;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+  uint32_t slot = kInvalidDescriptor;
+  bool uploaded = false;
+  bool failed = false;
+  std::chrono::steady_clock::time_point last_update{};
+  std::vector<uint8_t> pixels;
+};
+FpsOverlay g_fps_overlay;
+
+void PrepareFpsOverlayLocked(VideoState &s) {
+  if (!REXCVAR_GET(tw2de_fps_overlay)) return;
+  auto &o = g_fps_overlay;
+  if (o.failed || !Video::EnsureCommandListLocked()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (o.uploaded && now - o.last_update < std::chrono::milliseconds(200)) return;
+  constexpr plume::RenderFormat format = plume::RenderFormat::R8G8B8A8_UNORM;
+  constexpr uint32_t w = fps_overlay::kWidth, h = fps_overlay::kHeight;
+  if (!o.texture) {
+    o.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(w, h, 1, format));
+    if (o.texture) {
+      o.texture->setName("tw2de FPS overlay");
+      o.view = o.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(format));
+    }
+    if (o.view) o.slot = Video::AllocateTextureSlotLocked();
+    if (!o.texture || !o.view || o.slot == kInvalidDescriptor) {
+      o.failed = true;
+      RGPU_ERROR("[fps] could not create the FPS overlay");
+      return;
+    }
+    Video::SetTextureSlotLocked(o.slot, o.texture.get(), o.view.get());
+  }
+  constexpr uint32_t pitch = (w * 4 + 255u) & ~255u;
+  UploadAllocation staging = s.uploads[s.frame].Allocate(uint64_t(pitch) * h, 512);
+  if (!staging) return;
+  o.pixels.resize(size_t(w) * h * 4);
+  fps_overlay::Compose(renut::frame_stats::Get(), o.pixels.data());
+  auto *dst = static_cast<uint8_t *>(staging.cpu);
+  for (uint32_t y = 0; y < h; ++y)
+    std::memcpy(dst + size_t(y) * pitch, o.pixels.data() + size_t(y) * w * 4, w * 4);
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(o.texture.get(), plume::RenderTextureLayout::COPY_DEST));
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(o.texture.get(), 0, 0),
+                         plume::RenderTextureCopyLocation::PlacedFootprint(staging.ref.ref, format, w, h, 1,
+                                                                           pitch / 4, staging.ref.offset),
+                         0, 0, 0, nullptr);
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(o.texture.get(), plume::RenderTextureLayout::SHADER_READ));
+  o.layout = plume::RenderTextureLayout::SHADER_READ;
+  if (!o.uploaded) RGPU_INFO("[fps] FPS counter and frame-time graph enabled");
+  o.uploaded = true;
+  o.last_update = now;
+}
+
+void DrawFpsOverlayLocked(VideoState &s, uint32_t out_w, uint32_t out_h) {
+  auto &o = g_fps_overlay;
+  if (!REXCVAR_GET(tw2de_fps_overlay) || !o.uploaded || !o.texture) return;
+  const float scale = float(out_h) / 720.0f;
+  const uint32_t w = uint32_t(std::lround(fps_overlay::kWidth * scale));
+  const uint32_t h = uint32_t(std::lround(fps_overlay::kHeight * scale));
+  const int32_t margin = int32_t(std::lround(10 * scale));
+  if (!w || !h || w > out_w || h + margin > out_h) return;
+  const int32_t x = int32_t(out_w - w) / 2;
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->setViewports(plume::RenderViewport(float(x), float(margin), float(w), float(h)));
+  cmd->setScissors(plume::RenderRect(x, margin, x + int32_t(w), margin + int32_t(h)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(s.present_pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = 1.0f;
+  push.scale[1] = 1.0f;
+#if defined(PLUME_SWITCH_OUNCEVK)
+  push.translate[1] = 1.0f;
+  push.scale[1] = -1.0f;
+#endif
+  push.texture_index = o.slot;
+  push.sampler_index = kLinearClampSamplerSlot;
+  push.param0 = 1.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+}
+#endif
 
 // tw2de (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
@@ -435,6 +1221,30 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   // Logs, once, why the GPU stopped if an earlier submission faulted.
   ReportDeviceLost(s.device.get());
   PresentImage diag_image;
+#if defined(__SWITCH__)
+  if (image && DiagMovieRgbaImageLocked(s, diag_image))
+    image = &diag_image;
+  else if (image) {
+    static bool logged_game_frame = false;
+    if (!logged_game_frame) {
+      logged_game_frame = true;
+      RexSwitchBootLogf("present game frame desc=%u %ux%u", image->descriptor, image->width, image->height);
+    }
+    DiagMenuTargetReadbackLocked(s);
+    if (GameFrameSampleImageLocked(s, *image, diag_image)) {
+      image = &diag_image;
+      // desc=33 is the game-frame copy. After the title movie, arm the same
+      // menu logs even if WorldChoices.ini has not opened yet.
+      if (g_title_movie_ended)
+        ArmMenuDiagLocked("desc=33 after title movie", 0);
+      // The first armed presents carry the missing runtime state.
+      if (Tw2deMenuDiagArmed())
+        Tw2deLogMenuPresentStateLocked();
+      DiagGameFrameCopyPixelsLocked(s, *image);
+    }
+    DiagMenuSolidWriteLocked(s);
+  }
+#endif
   if (image && DiagTextureImageLocked(diag_image))
     image = &diag_image;
   ApplyVsync(s);
@@ -452,9 +1262,19 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
+#if defined(__SWITCH2__)
+  PrepareFpsOverlayLocked(s);
+#endif
   ServeCaptureLocked(s, image);  // tw2de: test captures (tw2de_renut_capture.h)
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
+    static uint32_t empty_logs = 0;
+    if (empty_logs++ < 8) {
+      RGPU_INFO("[present] swapchain framebuffers empty, present skipped");
+#if defined(__SWITCH__)
+      RexSwitchBootLog("present: swapchain framebuffers empty, present skipped");
+#endif
+    }
     if (s.list_open)
       detail::SubmitAndAdvance(s, nullptr, nullptr);
     return;
@@ -483,6 +1303,13 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     RebuildSwapChain(s);
     acquire = s.acquire_semaphores[s.frame].get();
     if (s.swap_framebuffers.empty() || !acquire_image()) {
+      static uint32_t acquire_fail_logs = 0;
+      if (acquire_fail_logs++ < 8) {
+        RGPU_INFO("[present] acquire failed, present skipped");
+#if defined(__SWITCH__)
+        RexSwitchBootLog("present: acquire failed, present skipped");
+#endif
+      }
       if (s.list_open)
         detail::SubmitAndAdvance(s, nullptr, nullptr);
       return;
@@ -530,6 +1357,21 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
   cmd->setFramebuffer(back_fb);
   const bool scan_out = image && image->texture && image->descriptor != kInvalidDescriptor;
+#if defined(__SWITCH__)
+  {
+    static uint32_t present_logs = 0;
+    ++present_logs;
+    static uint32_t last_desc = UINT32_MAX;
+    const uint32_t desc = image ? image->descriptor : 0;
+    if (present_logs <= 8 || present_logs % 120 == 0 || desc != last_desc)
+      RexSwitchBootLogf("present scan_out=%d desc=%u %ux%u source=%ux%u n=%u", scan_out ? 1 : 0,
+                        desc, image ? image->width : 0, image ? image->height : 0,
+                        image && image->source_width ? image->source_width : (image ? image->width : 0),
+                        image && image->source_height ? image->source_height : (image ? image->height : 0),
+                        present_logs);
+    last_desc = desc;
+  }
+#endif
   // Letterbox bars (and the whole output when there is no guest image). tw2de (2026-10-19, GPU): not when the
   // frame covers the whole output, where the scan-out writes every pixel the clear would.
   bool covers = false;
@@ -559,6 +1401,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   const bool notice = compile_notice::DrawLocked(s, cmd, out_w, out_h);
   // tw2de (2026-10-23): "Achievement unlocked", at the picture's top left (below the notice when it is up).
   achievement_popup::DrawLocked(s, cmd, out_w, out_h, picture_x, picture_y, compile_notice::BottomLocked());
+#if defined(__SWITCH2__)
+  DrawFpsOverlayLocked(s, out_w, out_h);
+#endif
 
   cmd->setFramebuffer(nullptr);
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -575,6 +1420,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     presented = s.swap_chain->present(image_index, waits, 1);
   }
   ft::Mark(timed_swap, ft::kPresented);
+#if defined(__SWITCH2__)
+  if (presented && scan_out)
+    RexSwitchBootLogFinishStartup();
+#endif
   compile_notice::NotePresentedLocked(s, presented ? image_index : UINT32_MAX, notice);
   if (!presented)
     s.resize_requested.store(true, std::memory_order_release);
@@ -699,6 +1548,10 @@ bool Video::LastOutputSize(uint32_t &width, uint32_t &height) {
 }
 
 bool CaptureFrame(rex::ui::RawImage &out, int timeout_ms) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return false;
+#endif
   FrameCapture &c = g_capture;
   std::unique_lock lock(c.mutex);
   const uint64_t ticket = c.requested.fetch_add(1, std::memory_order_acq_rel) + 1;

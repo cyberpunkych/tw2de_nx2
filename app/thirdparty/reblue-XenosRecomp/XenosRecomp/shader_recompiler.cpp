@@ -2363,7 +2363,12 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             for (size_t k = 0; k < inputs.size(); ++k)
             {
                 glslVertexInputs.push_back(inputs[k].first);
+#if defined(__SWITCH2__)
+                // Vulkan uses the host layout's original locations directly.
+                println("layout(location = {}) in vec4 {};", inputs[k].first, inputs[k].second);
+#else
                 println("layout(location = {}) in vec4 {};", k, inputs[k].second);
+#endif
             }
             out += "#define iVertexId uint(gl_VertexID)\n#define iInstanceId uint(gl_InstanceID)\n#define oPos gl_Position\n";
             uint32_t location = 0;

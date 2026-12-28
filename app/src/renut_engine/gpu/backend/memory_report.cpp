@@ -24,10 +24,12 @@
 extern "C" size_t __nx_heap_size;  // libnx; the SDK's runtime_switch.cpp sets it
 extern "C" char *fake_heap_end;    // libnx: the heap's end (sbrk grows towards it)
 // tw2de (2026-11-05): newlib's malloc (devkitA64 libc.a, mallocr.c): its bins, whose third word is the top chunk
-// (the heap's free end, where sbrk room is added), and its lock.
+// (the heap's free end, where sbrk room is added), and its lock. libounce's allocator does not export __malloc_av_.
+#if !defined(__SWITCH2__)
 extern "C" void *__malloc_av_[];
 extern "C" void __malloc_lock(struct _reent *);
 extern "C" void __malloc_unlock(struct _reent *);
+#endif
 // tw2de (2026-10-26): the guest memory's backing, taken from the heap as the game commits (sdk/src/core/
 // guest_memory_switch.cpp; never given back).
 extern "C" size_t RexGmCommittedBytes(void);
@@ -186,7 +188,11 @@ std::string SymbolName(uintptr_t address) {
 #endif
 
 unsigned long long HeapRoomBytes() {
-#if defined(__SWITCH__)
+#if defined(__SWITCH2__)
+  // libounce owns malloc. Its free-heap figure replaces newlib's __malloc_av_ top chunk, which would pull
+  // libc mallocr.o and redefine _malloc_r.
+  return heapGetFreeSize();
+#elif defined(__SWITCH__)
   // tw2de (2026-11-05): the top chunk's size read directly, in place of mallinfo().keepcost. mallinfo takes the
   // malloc lock and walks every free chunk of all 128 bins (newlib's __malloc_update_mallinfo); with the game's heap
   // that took 13-20 ms (tw2de_diag_vsync_timing run 7ae93717: the cold-texture check every 32 frames, the idle one
@@ -217,7 +223,9 @@ void MaybeReportMemory() {
   if (interval <= 0.0 || !REXCVAR_GET(log_diagnostics))
     return;
   uint64_t top = 0;
-#if defined(__SWITCH__)
+#if defined(__SWITCH2__)
+  top = heapGetFreeSize();
+#elif defined(__SWITCH__)
   {
     char *brk = static_cast<char *>(sbrk(0));
     top = fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0;
@@ -257,7 +265,24 @@ void MaybeReportMemory() {
             "MB, shared {:.0f}/{:.0f} MB)",
             Mb(process.private_bytes), Mb(process.resident_bytes), gpu.valid ? "used/budget" : "n/a",
             Mb(gpu.local_used), Mb(gpu.local_budget), Mb(gpu.shared_used), Mb(gpu.shared_budget));
-#if defined(__SWITCH__)
+#if defined(__SWITCH2__)
+  {
+    const uint64_t heap = heapGetTotalSize();
+    const uint64_t free_bytes = heapGetFreeSize();
+    RGPU_INFO("Memory: heap {:.0f} MB free of {:.0f} MB ({:.0f} MB room for large blocks)",
+              Mb(free_bytes), Mb(heap), Mb(HeapRoomBytes()));
+#if defined(PLUME_DEKO3D)
+    const plume::Deko3DStats &st = plume::GetDeko3DStats();
+    if (IsDeko3D())
+      RGPU_INFO("Memory: GPU {}", static_cast<plume::Deko3DDevice *>(s.device.get())->blockCensus());
+    RGPU_INFO("Memory: heap users: guest memory {:.0f} MB in {} chunks; GPU {:.0f} MB in use (images {:.0f}, buffers "
+              "{:.0f}, code {:.0f}, commands {:.0f})",
+              Mb(RexGmCommittedBytes()), RexGmChunkCount(),
+              Mb(st.imageBytes + st.bufferBytes + st.codeBytes + st.commandBytes), Mb(st.imageBytes),
+              Mb(st.bufferBytes), Mb(st.codeBytes), Mb(st.commandBytes));
+#endif
+  }
+#elif defined(__SWITCH__)
   // tw2de (2026-10-17): the Switch's malloc heap is fixed (__nx_heap_size, or the loader's), the guest's memory in
   // it: what the process line above cannot show there. GPU memory is not in it.
   {

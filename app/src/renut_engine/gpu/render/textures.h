@@ -40,6 +40,10 @@ struct HostSurface;
 
 struct HostTexture {
   u32 guest_va = 0;
+  // Header CPU addresses of the base and mip bytes. Switch 2 upload and hash
+  // read these: a virtual-heap address is not the physical window of its GPU page.
+  u32 cpu_base = 0;
+  u32 cpu_mip = 0;
   u32 desc[6] = {};  // the header fetch constant bits that define the data
 
   TextureDimension dimension = TextureDimension::Tex2D;
@@ -318,9 +322,25 @@ HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
 
 // Existing host texture for a guest texture VA, or nullptr.
 HostTexture *FindHostTextureLocked(u32 texture_va);
+// Guest bytes of the base level: size, nonzero count, min and max byte, and
+// whether the host texture has been uploaded. False if the texture is missing.
+bool MenuTextureSampleLocked(u32 texture_va, const TextureFetch &fetch, u32 *bytes, u32 *nonzero,
+                             u32 *min_byte, u32 *max_byte, int *uploaded);
+// Nearest guest texel of a linear Fmt8 base level at normalised UV, plus the
+// max byte in the 3x3 neighbourhood. False if the texture is missing or not
+// a linear Fmt8 level.
+bool MenuAtlasTexelLocked(u32 texture_va, const TextureFetch &fetch, float u, float v, u32 *x, u32 *y,
+                          u32 *texel, u32 *near_max);
+// Last 2048x1024 linear Fmt8 texture whose upload source was not empty. Switch
+// scan-out shows this movie luma texture when it has a host slot.
+extern u32 g_switch_movie_y_va;
 // tw2de (tw2de_frame_dump): reads the texture a draw samples back into <dir>/tex_<va>.bin. Submits and waits.
 uint64_t TextureFrameForLog();  // tw2de: diagnostics
 void DumpTextureLocked(u32 texture_va, const TextureFetch &fetch, const std::string &dir, int draw = -1);
+#if defined(__SWITCH2__)
+HostTexture *Switch2DumpSourceLocked(u32 texture_va, const TextureFetch &fetch);
+const uint8_t *Switch2TextureGuestLocked(const HostTexture &t, const TextureFetch &fetch, uint32_t &size);
+#endif
 // tw2de (2026-10-31): bytes a block of a host format (and its block size in pixels); 0 when the dump does not read it.
 uint32_t DumpBlockBytes(plume::RenderFormat f, uint32_t &block);
 // tw2de (2026-10-22, tw2de_frame_dump): what the host texture DumpTextureLocked would read holds now (it changes

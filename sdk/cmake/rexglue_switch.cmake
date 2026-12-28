@@ -16,10 +16,22 @@ include_guard(GLOBAL)
 if(NOT TARGET rex::switch_libs)
     add_library(rexglue_switch_libs INTERFACE)
     add_library(rex::switch_libs ALIAS rexglue_switch_libs)
-    target_link_directories(rexglue_switch_libs INTERFACE
-        "${DEVKITPRO}/portlibs/switch/lib"
-        "${DEVKITPRO}/libnx/lib")
+    if(NINTENDO_SWITCH2 OR EXISTS "${DEVKITPRO}/libounce/lib/libounce.a")
+        # libounce is the Switch 2 replacement for libnx. -lnx resolves to libounce's INPUT(libounce.a).
+        target_link_directories(rexglue_switch_libs INTERFACE
+            "${DEVKITPRO}/portlibs/switch2/lib"
+            "${DEVKITPRO}/portlibs/switch/lib"
+            "${DEVKITPRO}/libounce/lib")
+    else()
+        target_link_directories(rexglue_switch_libs INTERFACE
+            "${DEVKITPRO}/portlibs/switch/lib"
+            "${DEVKITPRO}/libnx/lib")
+    endif()
     target_link_libraries(rexglue_switch_libs INTERFACE zstd z nx stdc++ m)
+    if(NINTENDO_SWITCH2 OR EXISTS "${DEVKITPRO}/portlibs/switch2/lib/libvulkan.a")
+        # OunceVK: libvulkan.a is INPUT(-louncevk -lstdc++ -lm).
+        target_link_libraries(rexglue_switch_libs INTERFACE vulkan)
+    endif()
     target_link_options(rexglue_switch_libs INTERFACE -pthread)
 endif()
 
@@ -38,11 +50,19 @@ if(NOT TARGET rexglue_switch_startup)
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/runtime_switch.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_elf_stubs.c"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_crash_hooks.c"
+        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_boot_log.c"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_perf.cpp"
         # FPS and resolution for the console overlays (SaltyNX) and Reverse-NX reading.
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_saltynx.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_apm.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_vulkan_stubs.c")
+        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_apm.cpp")
+    if(NOT NINTENDO_SWITCH2 AND NOT EXISTS "${DEVKITPRO}/portlibs/switch2/lib/libvulkan.a")
+        target_sources(rexglue_switch_startup PRIVATE
+            "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_vulkan_stubs.c")
+    else()
+        # Keep posix_memalign, which the stub file also provided. OunceVK supplies the Vulkan entry points.
+        target_sources(rexglue_switch_startup PRIVATE
+            "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_posix_memalign.c")
+    endif()
     # switch_perf.cpp registers every thread (the profiler needs their handles)
     # by wrapping libnx's threadCreate/threadClose, which pthread goes through.
     # It also counts the libnx calls that cost IPC or walk memory (fences,
@@ -111,7 +131,11 @@ function(rexglue_switch_add_nro target_name)
         endif()
     endif()
     if(NOT ARG_ICON)
-        set(ARG_ICON "${DEVKITPRO}/libnx/default_icon.jpg")
+        if(EXISTS "${DEVKITPRO}/libounce/default_icon.jpg")
+            set(ARG_ICON "${DEVKITPRO}/libounce/default_icon.jpg")
+        else()
+            set(ARG_ICON "${DEVKITPRO}/libnx/default_icon.jpg")
+        endif()
     endif()
 
     find_program(REXGLUE_NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)

@@ -38,6 +38,9 @@
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video_internal.h"
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#endif
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 #include "renut_engine/gpu/tw2de_renut_record.h"  // tw2de (package 28b): tw2de_renut_record_worker
 #include <rex/frame_latency.h>  // tw2de (2026-10-20): the latency probe's "input -> GPU done"
@@ -50,7 +53,7 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include <plume_deko3d.h>  // tw2de (2026-10-20, tw2de_deko3d_latency_trim): fence copies
 #endif
 
-#if !defined(PLUME_DEKO3D)  // tw2de (2026-10-23): the Switch has the GLSL only (shaders/deko3d)
+#if !defined(PLUME_DEKO3D) || defined(__SWITCH2__)  // Switch 2 / OunceVK takes the SPIR-V host shaders
 #include "host_shaders/depth_resolve_ms_ps.spirv.h"
 #include "host_shaders/depth_resolve_ps.spirv.h"
 #include "host_shaders/present_ps.spirv.h"
@@ -62,6 +65,13 @@ void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, th
 #include "host_shaders/texture_mip_ps.spirv.h"
 #include "host_shaders/resolve_copy_ps.spirv.h"
 #include "host_shaders/resolve_copy_ms_ps.spirv.h"
+#include "host_shaders/lanczos2_ps.spirv.h"
+#include "host_shaders/depth_downsample_ps.spirv.h"
+#include "host_shaders/upscale_l15_ps.spirv.h"
+#include "host_shaders/fsr1_easu_ps.spirv.h"
+#include "host_shaders/upscale_bilinear_ps.spirv.h"
+#include "host_shaders/present_lanczos_ps.spirv.h"
+#include "host_shaders/present_easu_ps.spirv.h"
 #endif
 #if defined(PLUME_DEKO3D)  // tw2de (2026-10-17): the deko3d back end's (2026-10-23: GLSL, gpu.cmake renut_host_shader)
 #include "host_shaders/depth_resolve_ms_ps.deko3d.h"
@@ -109,8 +119,6 @@ VideoState &StateSlow() {
 }
 
 namespace {
-
-constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_UNORM;
 
 bool BuildUtilityLayout(VideoState &s) {
   plume::RenderDescriptorSetBuilder textures;
@@ -964,13 +972,25 @@ bool Video::CreateHostDevice() {
   s.render_interface = CreateRenderInterface();
   if (!s.render_interface) {
     RGPU_ERROR("{} render interface creation failed", BackendName(ActiveBackend()));
+#if defined(__SWITCH__)
+    RexSwitchBootLog("Vulkan: render interface creation failed");
+#endif
     return false;
   }
+#if defined(__SWITCH__)
+  RexSwitchBootLog("Vulkan: creating device");
+#endif
   s.device = s.render_interface->createDevice();
   if (!s.device) {
     RGPU_ERROR("{} device creation failed", BackendName(ActiveBackend()));
+#if defined(__SWITCH__)
+    RexSwitchBootLog("Vulkan: device creation failed");
+#endif
     return false;
   }
+#if defined(__SWITCH__)
+  RexSwitchBootLog("Vulkan: device created");
+#endif
   tw2de::renut_gpu::OnDeviceCreated(s.device.get());
   s.backend_description =
       std::string(BackendName(ActiveBackend())) + " on " + s.device->getDescription().name;

@@ -17,6 +17,9 @@
 #include <system_error>
 
 #include <rex/cvar.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/switch_boot_log.h>
+#endif
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-26): sdk/src/system/xobject.cpp
 REXCVAR_DECLARE(std::string, content_alternate_roots);  // tw2de (2026-11-10): sdk/src/system/xam/content_manager.cpp
 #if REX_PLATFORM_SWITCH
@@ -54,6 +57,9 @@ class FnxfXiiiLrApp : public rex::ReXApp {
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnPreSetup: start");
+#endif
     tw2de::romfs::Preload();  // tw2de (2026-11-09): the NRO's romfs into RAM, the NRO file closed
 #if REX_PLATFORM_SWITCH && TW2DE_RENUT_RENDERER
     // tw2de (2026-10-26): the memory report's heap sites (renut::nxs::HeapSitesReport), from here on: before the
@@ -139,6 +145,14 @@ class FnxfXiiiLrApp : public rex::ReXApp {
     // folder). A user_data_root / cache_root in tw2de.toml still wins (rex_app.cpp applies it after this).
     paths.user_data_root = "/switch/tw2de_nx/User";
     paths.cache_root = "/switch/tw2de_nx/User/cache";
+#if defined(__SWITCH2__)
+    // Walking tests use a separate copy of the saves.
+    {
+      std::error_code test_ec;
+      if (std::filesystem::exists("/switch/tw2de_walk_test", test_ec))
+        paths.user_data_root = "/switch/tw2de_nx/UserTest";
+    }
+#endif
     // tw2de (2026-11-10): the saves of FF XIII (535107E4) and FF XIII-2 (53510806), this game's XEX alternate
     // title IDs, from FNXF XIII's and FNXF XIII-2's folders, unless tw2de.toml names others (FF XIII-2 reads FF
     // XIII's the same way: the XDK's cross-title enumeration, XamContentAggregateCreateEnumerator). Not tested in LR yet.
@@ -158,10 +172,30 @@ class FnxfXiiiLrApp : public rex::ReXApp {
 
   std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& defaults,
                                                  std::function<void(rex::PathConfig)> resume) override {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnFinalizePaths: start");
+#endif
 #if TW2DE_RENUT_RENDERER
     // The window exists here: Renut's renderer comes up before the game starts.
-    if (tw2de::renut_gpu::Active())
-      renut::gpu::StartRenderer();
+    const bool renut_active = tw2de::renut_gpu::Active();
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("OnFinalizePaths: renut active %d", renut_active ? 1 : 0);
+#endif
+    if (renut_active) {
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLog("OnFinalizePaths: StartRenderer start");
+#endif
+      const bool renderer_ok = renut::gpu::StartRenderer();
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLogf("OnFinalizePaths: StartRenderer returned %d", renderer_ok ? 1 : 0);
+#endif
+      (void)renderer_ok;
+    }
+#elif REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnFinalizePaths: renut renderer not compiled");
+#endif
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnFinalizePaths: returning defaults");
 #endif
     return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
   }

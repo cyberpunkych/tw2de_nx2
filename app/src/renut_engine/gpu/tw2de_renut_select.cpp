@@ -39,6 +39,16 @@ bool LatchActive() {
                   "instead", REXCVAR_GET(tw2de_renderer));
     return true;
   }();
+#elif defined(__SWITCH2__)
+  // Switch 2 has OunceVK, and this NRO loads no SDK GPU plugin. The default
+  // tw2de_renderer = "native" therefore leaves the guest with no presenter and
+  // the screen stays black. Renut's Vulkan path is the Switch 2 presenter.
+  static const bool active = [] {
+    if (REXCVAR_GET(tw2de_renderer) != "renut")
+      REXLOG_WARN("tw2de_renderer = \"{}\": this Switch 2 build presents with Renut's Vulkan renderer",
+                  REXCVAR_GET(tw2de_renderer));
+    return true;
+  }();
 #else
   static const bool active = REXCVAR_GET(tw2de_renderer) == "renut";
 #endif

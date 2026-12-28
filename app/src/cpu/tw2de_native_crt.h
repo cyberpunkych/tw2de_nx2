@@ -12,9 +12,16 @@
 
 namespace tw2de::native_crt {
 
-inline uint8_t *P(uint8_t *base, uint32_t a) { return base + a; }
-inline uint32_t G(uint8_t *base, const void *p) {
-  return uint32_t(reinterpret_cast<const uint8_t *>(p) - base);
+inline uint8_t *P(uint8_t *base, uint32_t a) {
+#if REX_PLATFORM_SWITCH
+  return rex::memory::GuestPtr(base, a);
+#else
+  return base + a;
+#endif
+}
+// A search result stays in the guest address window in which the search started.
+inline uint32_t G(uint8_t *base, uint32_t start, const void *p) {
+  return start + uint32_t(reinterpret_cast<const uint8_t *>(p) - P(base, start));
 }
 inline int32_t Sign(int r) { return (r > 0) - (r < 0); }
 // tw2de (2026-10-24): a host write of guest memory marks its pages' store cards (rex/system/xmemory.h), as the
@@ -35,7 +42,7 @@ inline uint32_t Memset(uint8_t *base, uint32_t d, uint32_t c, uint32_t n) {
 }
 inline uint32_t Memchr(uint8_t *base, uint32_t p, uint32_t c, uint32_t n) {
   const void *r = std::memchr(P(base, p), int(c & 0xFF), n);
-  return r ? G(base, r) : 0;
+  return r ? G(base, p, r) : 0;
 }
 inline int32_t MemcmpSign(uint8_t *base, uint32_t a, uint32_t b, uint32_t n) {
   return Sign(std::memcmp(P(base, a), P(base, b), n));
@@ -60,15 +67,15 @@ inline uint32_t Strcat(uint8_t *base, uint32_t d, uint32_t s) {
 }
 inline uint32_t Strchr(uint8_t *base, uint32_t s, uint32_t c) {
   const char *r = std::strchr(reinterpret_cast<char *>(P(base, s)), int(char(c)));
-  return r ? G(base, r) : 0;
+  return r ? G(base, s, r) : 0;
 }
 inline uint32_t Strrchr(uint8_t *base, uint32_t s, uint32_t c) {
   const char *r = std::strrchr(reinterpret_cast<char *>(P(base, s)), int(char(c)));
-  return r ? G(base, r) : 0;
+  return r ? G(base, s, r) : 0;
 }
 inline uint32_t Strstr(uint8_t *base, uint32_t h, uint32_t n) {
   const char *r = std::strstr(reinterpret_cast<char *>(P(base, h)), reinterpret_cast<char *>(P(base, n)));
-  return r ? G(base, r) : 0;
+  return r ? G(base, h, r) : 0;
 }
 inline int32_t StrcmpSign(uint8_t *base, uint32_t a, uint32_t b) {
   return Sign(std::strcmp(reinterpret_cast<char *>(P(base, a)), reinterpret_cast<char *>(P(base, b))));
@@ -88,6 +95,10 @@ inline int32_t StrncmpSign(uint8_t *base, uint32_t a, uint32_t b, uint32_t n) {
 // lines.
 
 inline bool Overlap(uint32_t a, uint64_t an, uint32_t b, uint64_t bn) {
+#if REX_PLATFORM_SWITCH
+  a = rex::memory::GuestFoldOffset(a);
+  b = rex::memory::GuestFoldOffset(b);
+#endif
   return an && bn && uint64_t(a) < uint64_t(b) + bn && uint64_t(b) < uint64_t(a) + an;
 }
 

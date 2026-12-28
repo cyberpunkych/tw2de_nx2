@@ -11,6 +11,10 @@
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/platform.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/switch_boot_log.h>
+#endif
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/null_device.h>
 #include <rex/filesystem/vfs.h>
@@ -89,20 +93,35 @@ std::optional<EmbeddedMetadataAsset> Runtime::FindEmbeddedMetadata(
 }
 
 X_STATUS Runtime::Setup(RuntimeConfig config) {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: start");
+#endif
   if (instance_ != nullptr) {
     REXSYS_ERROR("Runtime::Setup() called but global instance already exists");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: instance already exists");
+#endif
     return X_STATUS_UNSUCCESSFUL;
   }
   instance_ = this;
 
   auto fail = [this](X_STATUS status, std::string_view reason) {
     REXSYS_ERROR("Runtime::Setup failed: {}", reason);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("Runtime::Setup: failed %.*s", static_cast<int>(reason.size()), reason.data());
+#endif
     Shutdown();
     return status;
   };
 
   // Initialize SEH exception support for hardware exception handling
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: initialize_seh start");
+#endif
   rex::initialize_seh();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: initialize_seh done");
+#endif
 
   // Initialize clock
   chrono::Clock::set_guest_tick_frequency(50000000);
@@ -115,10 +134,16 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
   tool_mode_ = config.tool_mode;
 
   // Create memory system first
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: Memory::Initialize start");
+#endif
   memory_ = std::make_unique<memory::Memory>();
   if (!memory_->Initialize()) {
     return fail(X_STATUS_UNSUCCESSFUL, "memory init failed");
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: Memory::Initialize done");
+#endif
 
   export_resolver_ = std::make_unique<runtime::ExportResolver>();
 
@@ -127,59 +152,104 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
 
   // Create virtual file system
   file_system_ = std::make_unique<rex::filesystem::VirtualFileSystem>();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: dispatcher and VFS objects ready");
+#endif
 
   // Create kernel state - this sets the global singleton
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: KernelState start");
+#endif
   kernel_state_ = std::make_unique<system::KernelState>(this);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: KernelState done");
+#endif
 
   // Initialize input from injected config
   if (config.input_factory) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: input start");
+#endif
     input_system_ = config.input_factory(tool_mode_);
     if (input_system_) {
       X_STATUS input_status = input_system_->Setup();
       if (XFAILED(input_status)) {
         REXSYS_WARN("Failed to initialize input system (status {:08X}) - input disabled",
                     input_status);
+#if REX_PLATFORM_SWITCH
+        RexSwitchBootLogf("Runtime::Setup: input failed %08X, disabled", input_status);
+#endif
         input_system_.reset();
       } else {
         REXSYS_DEBUG("Input system initialized");
+#if REX_PLATFORM_SWITCH
+        RexSwitchBootLog("Runtime::Setup: input done");
+#endif
       }
     }
   }
 
   // HLE kernel modules and apps.
   if (config.kernel_init) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: kernel_init start");
+#endif
     config.kernel_init(this, kernel_state_.get());
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: kernel_init done");
+#endif
   }
 
   // Initialize the APU (Audio Processing Unit) from injected config
   if (config.audio_factory) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: audio start");
+#endif
     audio_system_ = config.audio_factory(function_dispatcher_.get());
     if (audio_system_) {
       X_STATUS audio_status = audio_system_->Setup(kernel_state_.get());
       if (XFAILED(audio_status)) {
         REXSYS_WARN("Failed to initialize audio system (status {:08X}) - audio disabled",
                     audio_status);
+#if REX_PLATFORM_SWITCH
+        RexSwitchBootLogf("Runtime::Setup: audio failed %08X, disabled", audio_status);
+#endif
         audio_system_.reset();
       } else {
         REXSYS_DEBUG("Audio system initialized");
+#if REX_PLATFORM_SWITCH
+        RexSwitchBootLog("Runtime::Setup: audio done");
+#endif
       }
     }
   }
 
   // Set up VFS: game_data_root as game:/d:, update_data_root as update:
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: SetupVfs start");
+#endif
   if (!SetupVfs()) {
     return fail(X_STATUS_UNSUCCESSFUL, "VFS setup failed");
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: SetupVfs done");
+#endif
 
   // Skip GPU initialization in tool mode (for analysis tools like codegen)
   if (tool_mode_) {
     REXSYS_DEBUG("Runtime initialized in tool mode (no GPU)");
     setup_complete_ = true;
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: tool mode, no GPU");
+#endif
     return X_STATUS_SUCCESS;
   }
 
   // Initialize GPU from injected config
   if (config.graphics) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: GPU setup start");
+#endif
     graphics_system_ = std::move(config.graphics);
     bool with_presentation = (app_context_ != nullptr);
     X_STATUS gpu_status = graphics_system_->Setup(function_dispatcher_.get(), kernel_state_.get(),
@@ -188,30 +258,54 @@ X_STATUS Runtime::Setup(RuntimeConfig config) {
       return fail(gpu_status, "GPU setup failed");
     }
     REXSYS_DEBUG("GPU system initialized (presentation={})", with_presentation);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: GPU setup done");
+#endif
   } else {
     REXSYS_DEBUG("Runtime initialized without graphics system (native rendering mode)");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup: no graphics system");
+#endif
   }
 
   REXSYS_DEBUG("Runtime initialized successfully");
   setup_complete_ = true;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup: done");
+#endif
   return X_STATUS_SUCCESS;
 }
 
 X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig config) {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup image: start");
+#endif
   X_STATUS status = Setup(std::move(config));
   if (status != X_STATUS_SUCCESS) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("Runtime::Setup image: base setup failed %08X", status);
+#endif
     return status;
   }
 
   codegen_flags_ = image_info.codegen_flags;
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup image: function table start");
+#endif
   if (!function_dispatcher_->InitializeFunctionTable(image_info.code_base, image_info.code_size,
                                                      image_info.image_base, image_info.image_size,
                                                      /*is_entrypoint=*/true)) {
     REXSYS_ERROR("Failed to initialize function table");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Runtime::Setup image: function table failed");
+#endif
     Shutdown();
     return X_STATUS_UNSUCCESSFUL;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup image: function table done");
+#endif
 
   if (image_info.func_mappings) {
     int count = 0;
@@ -237,9 +331,15 @@ X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig confi
                  duplicates, rejected);
     if (rejected > 0) {
       REXSYS_ERROR("PPCImageInfo registration: {} func_mappings entries rejected", rejected);
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLogf("Runtime::Setup image: func_mappings rejected %d", rejected);
+#endif
       Shutdown();
       return X_STATUS_UNSUCCESSFUL;
     }
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("Runtime::Setup image: func_mappings registered %d", count);
+#endif
   }
 
   REXSYS_DEBUG("Runtime setup complete (code: {:08X}-{:08X}, image: {:08X}-{:08X})",
@@ -253,6 +353,9 @@ X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig confi
       flags.skip_lr, flags.skip_msr, flags.ctr_as_local, flags.xer_as_local, flags.cr_as_local,
       flags.reserved_as_local, flags.non_argument_as_local, flags.non_volatile_as_local);
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Runtime::Setup image: done");
+#endif
   return X_STATUS_SUCCESS;
 }
 
@@ -309,15 +412,27 @@ static std::filesystem::path AbsoluteRoot(const std::filesystem::path& p) {
 }
 
 bool Runtime::SetupVfs() {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("SetupVfs: start");
+#endif
   if (game_data_root_.empty()) {
     REXSYS_WARN("Runtime::SetupVfs: No game_data_root specified, skipping VFS setup");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("SetupVfs: no game data root, skipped");
+#endif
     return true;
   }
 
   auto abs_game_root = AbsoluteRoot(game_data_root_);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("SetupVfs: game root %s", abs_game_root.string().c_str());
+#endif
   std::error_code exists_ec;
   if (!std::filesystem::exists(abs_game_root, exists_ec)) {
     REXSYS_ERROR("Runtime::SetupVfs: game_data_root does not exist: {}", abs_game_root.string());
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("SetupVfs: game data root missing");
+#endif
     return false;
   }
 
@@ -327,10 +442,16 @@ bool Runtime::SetupVfs() {
       mount_path, abs_game_root, !REXCVAR_GET(allow_game_relative_writes));
   if (!device->Initialize()) {
     REXSYS_ERROR("Runtime::SetupVfs: Failed to initialize host path device");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("SetupVfs: host path device init failed");
+#endif
     return false;
   }
   if (!file_system_->RegisterDevice(std::move(device))) {
     REXSYS_ERROR("Runtime::SetupVfs: Failed to register host path device");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("SetupVfs: host path device register failed");
+#endif
     return false;
   }
   REXSYS_DEBUG("  Mounted {} at {}", abs_game_root.string(), mount_path);
@@ -339,6 +460,31 @@ bool Runtime::SetupVfs() {
   file_system_->RegisterSymbolicLink("game:", mount_path);
   file_system_->RegisterSymbolicLink("d:", mount_path);
   REXSYS_DEBUG("  Registered symbolic links: game:, d:");
+
+  // The Xbox game opens game:\data\gamesaves\ for writing. The game mount is
+  // read-only, so that create returns ACCESS_DENIED and the new-game path then
+  // calls a null guest function. Keep those files in the user folder.
+  if (!user_data_root_.empty()) {
+    auto save_root = AbsoluteRoot(user_data_root_) / "gamesaves";
+    std::error_code save_ec;
+    std::filesystem::create_directories(save_root, save_ec);
+    auto save_device = std::make_unique<rex::filesystem::HostPathDevice>(
+        "\\Device\\Tw2GameSaves", save_root, false, true);
+    if (!save_ec && save_device->Initialize() &&
+        file_system_->RegisterDevice(std::move(save_device))) {
+      file_system_->RegisterSymbolicLink("tw2save:", "\\Device\\Tw2GameSaves");
+      REXSYS_DEBUG("  Mounted {} at \\Device\\Tw2GameSaves", save_root.string());
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLogf("SetupVfs: gamesaves %s", save_root.string().c_str());
+#endif
+    } else {
+      REXSYS_ERROR("Runtime::SetupVfs: Failed to mount writable gamesaves at {}",
+                   save_root.string());
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLog("SetupVfs: gamesaves mount failed");
+#endif
+    }
+  }
 
   // Mount update_data_root as update:\ if provided
   if (!update_data_root_.empty()) {
@@ -373,21 +519,40 @@ bool Runtime::SetupVfs() {
   // Games handle "device not found" gracefully but don't handle actual device
   // errors (like NAME_COLLISION) well. Let cache: fail cleanly.
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("SetupVfs: done");
+#endif
   return true;
 }
 
 X_STATUS Runtime::LoadXexImage(const std::string_view module_path) {
   REXSYS_DEBUG("Loading XEX image: {}", std::string(module_path));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("LoadXexImage: start");
+#endif
 
   auto module = system::object_ref<system::UserModule>(new system::UserModule(kernel_state_.get()));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("LoadXexImage: LoadFromFile start");
+#endif
   X_STATUS status = module->LoadFromFile(module_path);
   if (XFAILED(status)) {
     REXSYS_ERROR("Runtime::LoadXexImage: Failed to load module, status {:08X}", status);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("LoadXexImage: LoadFromFile failed %08X", status);
+#endif
     return status;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("LoadXexImage: LoadFromFile done");
+  RexSwitchBootLog("LoadXexImage: SetExecutableModule start");
+#endif
 
   kernel_state_->SetExecutableModule(module);
   REXSYS_DEBUG("  XEX image loaded successfully");
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("LoadXexImage: done");
+#endif
   return X_STATUS_SUCCESS;
 }
 

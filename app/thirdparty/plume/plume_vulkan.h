@@ -33,10 +33,15 @@
 // For VK_KHR_portability_subset
 #define VK_ENABLE_BETA_EXTENSIONS
 
+#if defined(__SWITCH__) && defined(PLUME_SWITCH_OUNCEVK)
+// OunceVK exports the Vulkan entry points. volk's dlopen of libvulkan.so.1 is not used.
+#include <vulkan/vulkan.h>
+#else
 #if defined(__SWITCH__)
 #include "plume_volk_names.h"
 #endif
 #include <volk.h>
+#endif
 
 #ifdef __clang__
 #pragma clang diagnostic push
@@ -71,6 +76,10 @@ namespace plume {
         RenderBarrierStages barrierStages = RenderBarrierStage::NONE;
         // Access declared by the last barrier (unknown at creation: assume it may have been written).
         RenderBufferAccessBits barrierAccess = RenderBufferAccess::READ | RenderBufferAccess::WRITE;
+#if defined(__SWITCH2__)
+        bool nonCoherent = false;
+        void syncHostMemory(const RenderRange *range, bool invalidate);
+#endif
 
         VulkanBuffer() = default;
         VulkanBuffer(VulkanDevice *device, VulkanPool *pool, const RenderBufferDesc &desc);
@@ -242,6 +251,9 @@ namespace plume {
         VkSwapchainKHR vk = VK_NULL_HANDLE;
         VulkanCommandQueue *commandQueue = nullptr;
         VkSurfaceKHR surface = VK_NULL_HANDLE;
+        RenderWindow renderWindow = {};
+        uint32_t textureCount = 0;
+        RenderFormat format = RenderFormat::UNKNOWN;
 #if defined(__APPLE__) && !defined(__SWITCH__)
         std::unique_ptr<CocoaWindow> windowWrapper;
 #endif
@@ -349,6 +361,9 @@ namespace plume {
         bool scissorBound = false;
         float boundDepthBias[3] = {};
         bool depthBiasBound = false;
+#if defined(__SWITCH2__)
+        bool hostReadbackPending = false;
+#endif
 
         // Scratch storage for the hot paths (instead of thread_local vectors, which cost a TLS
         // lookup per access; a command list is only recorded by one thread at a time).

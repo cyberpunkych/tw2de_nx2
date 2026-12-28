@@ -4,3 +4,21 @@
 /pgo/
 /pgo-o2/
 __pycache__/
+
+# Switch 2 builds, local diagnostics, and user data
+/build-*/
+/sdk/out/
+/logs/
+/.codegraph/
+*.log
+*.nro
+*.nso
+*.elf
+/frame_dump/
+/User/
+/UserTest/
+*.xex
+*.xexp
+*.sav
+*.dzip
+*.cache

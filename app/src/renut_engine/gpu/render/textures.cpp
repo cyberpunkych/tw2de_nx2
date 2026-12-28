@@ -2,6 +2,7 @@
  * @file    gpu/render/textures.cpp
  */
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/switch2_capture.h"
 
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05, tw2de_diag_vsync_timing: the bookkeeping by part)
 
@@ -19,6 +20,7 @@
 #include <xxhash.h>
 #include <fmt/format.h>
 #include <rex/cvar.h>
+#include <rex/system/xmemory.h>
 
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
 
@@ -38,9 +40,15 @@
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/backend/video_internal.h"  // tw2de: DumpTextureLocked
 #include "cpu/tw2de_texture_sources.h"  // tw2de (2026-10-25): tw2de_diag_texture_sources
+#if defined(__SWITCH__)
+bool Tw2deFillEmptyMovieTexture(uint8_t *dst, uint32_t dst_pitch, uint32_t width, uint32_t height);
+#endif
 #include "cpu/tw2de_glyphs.h"  // tw2de (2026-10-25): the language pack's characters
 #include "cpu/tw2de_images.h"  // tw2de (2026-10-25): the language pack's pictures
 #include "cpu/tw2de_switch_buttons.h"  // tw2de (2026-10-25): tw2de_switch_buttons
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#endif
 
 // TW2 (2026-11-12, a test of the green tint): off, a resolve destination whose fetch swizzle does not start with X
 // is taken as stored unswapped (the fetch swizzle then exchanges red and blue as written).
@@ -298,6 +306,34 @@ constexpr uint32_t kSampleEndBytes = 256;
 constexpr uint32_t kSampleProbes = 8;
 constexpr uint32_t kSampleProbeBytes = 64;
 
+// Bytes the game wrote for this texture. On Switch 2 the header CPU address is
+// the host copy; GuestPhysicalPtr of the GPU page is the separate physical window.
+const uint8_t *TextureGuestBytes(const HostTexture &t, const TextureFetch *fetch, u32 gpu_address) {
+#if defined(__SWITCH__)
+  const u32 base_page = fetch ? fetch->BasePage() : t.sample_pages[0];
+  const u32 mip_page = fetch ? fetch->MipPage() : t.sample_pages[1];
+  auto read_cpu = [&](u32 cpu, u32 page) -> const uint8_t * {
+    if (!cpu || !page)
+      return nullptr;
+    if ((d3d::CpuToGpuAddress(cpu) >> 12) != page)
+      return nullptr;
+    const u32 gpu_base = page << 12;
+    if (gpu_address < gpu_base)
+      return nullptr;
+    return GuestPtr<const uint8_t>(cpu + (gpu_address - gpu_base));
+  };
+  if (const uint8_t *base = read_cpu(t.cpu_base, base_page)) {
+    const u32 gpu_base = base_page << 12;
+    const u32 span = t.sample_sizes[0] ? t.sample_sizes[0] : 0x1000u;
+    if (gpu_address < gpu_base + span || !mip_page || mip_page == base_page)
+      return base;
+  }
+  if (const uint8_t *mip = read_cpu(t.cpu_mip, mip_page))
+    return mip;
+#endif
+  return GuestPhysicalPtr<const uint8_t>(gpu_address);
+}
+
 // Cheap content fingerprint of a tiled texture: the first and last 256 bytes
 // of the base level and of the mip chain, and spans spread through each. The
 // game streams textures into memory another one used, with the same header
@@ -315,7 +351,7 @@ uint64_t SampleHash(const TextureFetch &fetch, HostTexture &t) {
     const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
     if (!page || !size)
       continue;
-    const auto *data = GuestPhysicalPtr<const uint8_t>(page << 12);
+    const auto *data = TextureGuestBytes(t, &fetch, page << 12);
     const uint32_t n = std::min<uint32_t>(size, kSampleEndBytes);
     std::memcpy(gathered + at, data, n);
     std::memcpy(gathered + at + n, data + size - n, n);
@@ -342,7 +378,7 @@ uint64_t ContentHash(const TextureFetch &fetch, HostTexture &t) {
   for (u32 i = 0; i < 2; ++i) {
     const uint32_t page = t.sample_pages[i], size = t.sample_sizes[i];
     if (page && size)
-      hash = tw2de::renut_gpu::ContentHash64(GuestPhysicalPtr<const uint8_t>(page << 12), size, hash);  // tw2de
+      hash = tw2de::renut_gpu::ContentHash64(TextureGuestBytes(t, &fetch, page << 12), size, hash);  // tw2de
   }
   return hash;
 }
@@ -353,7 +389,7 @@ bool ExtentClean(HostTexture &t, uint64_t proven) {
   bool clean = proven != UINT64_MAX;
   for (u32 i = 0; i < 2; ++i) {
     if (t.sample_pages[i] && t.sample_sizes[i])
-      clean &= GuestRangeCardsClean(GuestPhysicalPtr<const u8>(t.sample_pages[i] << 12), t.sample_sizes[i], proven);
+      clean &= GuestRangeCardsClean(TextureGuestBytes(t, nullptr, t.sample_pages[i] << 12), t.sample_sizes[i], proven);
   }
   return clean;
 }
@@ -986,6 +1022,14 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   const auto start = std::chrono::steady_clock::now();
   g_upload_read_ms = 0.0;
   const bool ok = UploadUntimed(t, fetch, defer_read);
+#if defined(__SWITCH2__)
+  if (RexSwitch2DiagnosticsEnabled() && switch2diag::IsBone(fetch)) {
+    switch2diag::RegisterBone(fetch, t.guest_va, t.cpu_base);
+    switch2diag::Trace(switch2diag::kUpload, "texture upload", fetch.BasePage() << 12, 768u * 256u * 16u,
+                       fmt::format(" resource={:08X} cpu={:08X} ok={} deferred={} dynamic={} lock_driven={}",
+                                   t.guest_va, t.cpu_base, ok, defer_read, t.dynamic, t.lock_driven));
+  }
+#endif
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
   g_texture_upload_ns.fetch_add(uint64_t(ns), std::memory_order_relaxed);
   // tw2de (2026-10-28): TakeTextureUploadReport.
@@ -1021,7 +1065,7 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
       (tw2de::GlyphsActive() || tw2de::ImagesActive() || tw2de::SwitchButtonsActive())) {
     const TextureLevelLayout base = GetTextureLevelLayout(fetch, 0);
     if (base.page && !base.in_tail) {
-      auto *data = const_cast<uint8_t *>(GuestPhysicalPtr<const uint8_t>((base.page << 12) + base.offset));
+      auto *data = const_cast<uint8_t *>(TextureGuestBytes(t, &fetch, (base.page << 12) + base.offset));
       if (fetch.Format() == GpuTextureFormat::FmtDXT1 && fetch.Tiled() && base.pitch_texels == t.width)
         tw2de::GlyphsPatchAtlas(data, t.width, t.height);
       tw2de::SwitchButtonsPatch(data, u32(fetch.Format()), t.width, t.height, fetch.Tiled());  // tw2de: the buttons
@@ -1051,6 +1095,48 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
   // kick's flush (FlushTextureFillsLocked, right after FlushVertexFillsLocked starts a new interval; a later one is
   // only more cautious).
   t.read_interval = CardsInterval() + (defer_read ? 1 : 0);
+#if defined(__SWITCH__)
+  if (fetch.Format() == GpuTextureFormat::Fmt8 && !fetch.Tiled()) {
+    const TextureLevelLayout base = GetTextureLevelLayout(fetch, 0);
+    u8 *src = base.page ? const_cast<u8 *>(TextureGuestBytes(t, &fetch, (base.page << 12) + base.offset)) : nullptr;
+    u32 row_min = 255, row_max = 0;
+    if (src) {
+      const u32 n = t.width ? std::min(t.width, 256u) : 64u;
+      for (u32 i = 0; i < n; ++i) {
+        row_min = std::min(row_min, u32(src[i]));
+        row_max = std::max(row_max, u32(src[i]));
+      }
+    }
+    int filled = 0;
+    if (src && row_max == 0 && Tw2deFillEmptyMovieTexture(src, base.pitch_texels, t.width, t.height)) {
+      filled = 1;
+      row_min = 255;
+      row_max = 0;
+      const u32 n = t.width ? std::min(t.width, 256u) : 64u;
+      for (u32 i = 0; i < n; ++i) {
+        row_min = std::min(row_min, u32(src[i]));
+        row_max = std::max(row_max, u32(src[i]));
+      }
+      rex::memory::MarkStoreCardsHost(src, size_t(base.pitch_texels) * t.height);
+    }
+    if (t.width == 2048 && t.height == 1024 && row_max > 0)
+      g_switch_movie_y_va = t.guest_va;
+    static uint32_t linear_logs = 0;
+    if (linear_logs < 8
+#if defined(__SWITCH2__)
+        && RexSwitch2DiagnosticsEnabled()
+#endif
+    ) {
+      ++linear_logs;
+      RexSwitchBootLogf("tex linear upload %u va=%08X %ux%u pitch=%u off=%u src0=%02X min=%u max=%u filled=%d",
+                        linear_logs, t.guest_va, t.width, t.height, base.pitch_texels, base.offset, src ? src[0] : 0,
+                        row_min, row_max, filled);
+      RGPU_INFO("[renut] tex linear upload {} va={:08X} {}x{} pitch={} off={} src0={:02X} min={} max={} filled={}",
+                linear_logs, t.guest_va, t.width, t.height, base.pitch_texels, base.offset, src ? src[0] : 0, row_min,
+                row_max, filled);
+    }
+  }
+#endif
   // tw2de (2026-10-19, render-thread proposal 3): no g_texture_epoch bump: an upload changes content, not a binding.
   t.resolve_signature = 0;  // tw2de (tw2de_renut_resolve_skip): not what a resolve left any more
   u32 block_width, block_height;
@@ -1123,7 +1209,7 @@ bool UploadUntimed(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
     const uint32_t slice_pitch = row_pitch * blocks_h;
     for (uint32_t slice = 0; slice < slices; ++slice) {
       const uint32_t guest_slice = std::min(slice, t.depth - 1);
-      src.base = GuestPhysicalPtr<const uint8_t>((page << 12) + level_offset +
+      src.base = TextureGuestBytes(t, &fetch, (page << 12) + level_offset +
                                                  guest_slice * layout.slice_bytes);
       // tw2de (2026-10-27): a level with pending memexport results, untiled from its window on the GPU.
       const bool pending_level = from_exports && level < export_plan.count && export_plan.gpu[level];
@@ -1757,6 +1843,17 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   slot->gpu_written = true;
   slot->uploaded = true;
   slot->used_frame = g_frame;
+#if defined(__SWITCH2__)
+  if (RexSwitch2DiagnosticsEnabled() && switch2diag::IsBone(fetch))
+    switch2diag::RegisterBone(fetch, texture_va, slot->cpu_base);
+  if (RexSwitch2DiagnosticsEnabled()) {
+    u32 pages[2] = {}, sizes[2] = {};
+    TextureGuestExtent(fetch, pages, sizes);
+    switch2diag::Trace(switch2diag::kResolve, depth ? "depth resolve" : "resolve", pages[0] << 12, sizes[0],
+                       fmt::format(" resource={:08X} {}x{} fmt={}", texture_va, slot->width, slot->height,
+                                   u32(fetch.Format())));
+  }
+#endif
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
   if (entry != slot.get()) {
     entry = slot.get();
@@ -1891,7 +1988,7 @@ bool UploadDirtyRowsLocked(HostTexture &t, const TextureFetch &fetch) {
     src.x_blocks = layout.tail_x_blocks;
     src.y_blocks = layout.tail_y_blocks + runs[i].y0;
     src.z_offset = layout.tail_z;
-    src.base = GuestPhysicalPtr<const uint8_t>(u32(base));
+    src.base = TextureGuestBytes(t, &fetch, u32(base));
     g_pending_fills.push_back({t.info, fetch, src, t.width, n, 1, static_cast<uint8_t *>(staging[i].cpu), row_pitch,
                                row_pitch * n});
     cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(t.texture.get(), 0, 0),
@@ -2105,6 +2202,31 @@ void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size) {
 }
 
 void NoteTextureUnlocked(u32 resource_va) {
+#if defined(__SWITCH2__)
+  if (const auto *resource = RexSwitch2DiagnosticsEnabled() ? GuestPtr<const d3d::Resource>(resource_va) : nullptr) {
+    const u32 type = u32(resource->Common) & d3d::kCommonTypeMask;
+    if (type == u32(d3d::ResourceType::Texture)) {
+      const auto *header = GuestPtr<const d3d::BaseTexture>(resource_va);
+      const TextureFetch fetch = TextureFetch::FromHeader(header->Format);
+      if (fetch.IsTexture()) {
+        const u32 cpu = u32(header->Format.dword[1]) & ~0xFFFu;
+        if (RexSwitch2DiagnosticsEnabled() && switch2diag::IsBone(fetch))
+          switch2diag::RegisterBone(fetch, resource_va, cpu);
+        u32 base_bytes = 0, mip_bytes = 0;
+        GetTextureDataSizes(fetch, base_bytes, mip_bytes);
+        switch2diag::Trace(switch2diag::kUnlock, "texture unlock", fetch.BasePage() << 12, base_bytes,
+                           fmt::format(" resource={:08X} cpu={:08X} fmt={}", resource_va, cpu, u32(fetch.Format())));
+      }
+    } else if (type == u32(d3d::ResourceType::VertexBuffer)) {
+      const auto *vb = GuestPtr<const d3d::VertexBuffer>(resource_va);
+      const u32 cpu = u32(vb->Format.dword[0]) & ~3u;
+      const u32 size = u32(vb->Format.dword[1]) & 0x3FFFFFCu;
+      if (cpu)
+        switch2diag::Trace(switch2diag::kUnlock, "vertex buffer unlock", d3d::CpuToGpuAddress(cpu), size,
+                           fmt::format(" resource={:08X} cpu={:08X}", resource_va, cpu));
+    }
+  }
+#endif
   std::lock_guard lock(g_unlocked_mutex);
   g_unlocked.push_back(resource_va);
 }
@@ -2125,6 +2247,132 @@ void FlushTextureFillsLocked() {
 HostTexture *FindHostTextureLocked(u32 texture_va) {
   auto it = g_textures.find(texture_va);
   return it != g_textures.end() ? it->second.get() : nullptr;
+}
+
+bool MenuTextureSampleLocked(u32 texture_va, const TextureFetch &fetch, u32 *bytes, u32 *nonzero,
+                             u32 *min_byte, u32 *max_byte, int *uploaded) {
+  HostTexture *t = FindHostTextureLocked(texture_va);
+  if (!t)
+    return false;
+  KnowGuestExtent(fetch, *t);
+  const u32 page = t->sample_pages[0];
+  u32 size = t->sample_sizes[0];
+  if (bytes)
+    *bytes = size;
+  if (uploaded)
+    *uploaded = t->uploaded ? 1 : 0;
+  if (!page || !size) {
+    if (nonzero)
+      *nonzero = 0;
+    if (min_byte)
+      *min_byte = 0;
+    if (max_byte)
+      *max_byte = 0;
+    return true;
+  }
+  const uint8_t *data = TextureGuestBytes(*t, &fetch, page << 12);
+  if (!data) {
+    if (nonzero)
+      *nonzero = 0;
+    if (min_byte)
+      *min_byte = 0;
+    if (max_byte)
+      *max_byte = 0;
+    return true;
+  }
+  if (size > 4u * 1024u * 1024u)
+    size = 4u * 1024u * 1024u;
+  u32 nz = 0, mn = 255, mx = 0;
+  for (u32 i = 0; i < size; ++i) {
+    const u32 b = data[i];
+    nz += b != 0;
+    mn = std::min(mn, b);
+    mx = std::max(mx, b);
+  }
+  if (nonzero)
+    *nonzero = nz;
+  if (min_byte)
+    *min_byte = mn;
+  if (max_byte)
+    *max_byte = mx;
+  return true;
+}
+
+namespace {
+int MenuMapTexel(float uv, int size, TextureAddress mode) {
+  if (size <= 0)
+    return 0;
+  int i = int(std::floor(uv * float(size)));
+  if (mode == TextureAddress::Wrap) {
+    i %= size;
+    if (i < 0)
+      i += size;
+    return i;
+  }
+  if (i < 0)
+    return 0;
+  if (i >= size)
+    return size - 1;
+  return i;
+}
+}  // namespace
+
+bool MenuAtlasTexelLocked(u32 texture_va, const TextureFetch &fetch, float u, float v, u32 *x, u32 *y,
+                          u32 *texel, u32 *near_max) {
+  if (x)
+    *x = 0;
+  if (y)
+    *y = 0;
+  if (texel)
+    *texel = 0;
+  if (near_max)
+    *near_max = 0;
+  if (fetch.Format() != GpuTextureFormat::Fmt8 || fetch.Tiled())
+    return false;
+  HostTexture *t = FindHostTextureLocked(texture_va);
+  if (!t)
+    return false;
+  KnowGuestExtent(fetch, *t);
+  const TextureLevelLayout base = GetTextureLevelLayout(fetch, 0);
+  if (!base.page || !base.pitch_texels)
+    return false;
+  const uint8_t *data = TextureGuestBytes(*t, &fetch, (base.page << 12) + base.offset);
+  if (!data)
+    return false;
+  u32 width = 0, height = 0, depth = 0;
+  fetch.Size(width, height, depth);
+  if (!width || !height)
+    return false;
+  const int tx = MenuMapTexel(u, int(width), fetch.Address(0));
+  const int ty = MenuMapTexel(v, int(height), fetch.Address(1));
+  const u32 pitch = base.pitch_texels;
+  auto at = [&](int px, int py) -> u32 {
+    if (px < 0)
+      px = 0;
+    if (py < 0)
+      py = 0;
+    if (px >= int(width))
+      px = int(width) - 1;
+    if (py >= int(height))
+      py = int(height) - 1;
+    const size_t off = size_t(py) * pitch + size_t(px);
+    if (t->sample_sizes[0] && off >= t->sample_sizes[0])
+      return 0;
+    return data[off];
+  };
+  u32 mx = 0;
+  for (int oy = -1; oy <= 1; ++oy)
+    for (int ox = -1; ox <= 1; ++ox)
+      mx = std::max(mx, at(tx + ox, ty + oy));
+  if (x)
+    *x = u32(tx);
+  if (y)
+    *y = u32(ty);
+  if (texel)
+    *texel = at(tx, ty);
+  if (near_max)
+    *near_max = mx;
+  return true;
 }
 
 void ReleaseHostTextureLocked(u32 texture_va) {
@@ -2206,9 +2454,37 @@ uint64_t DumpContentSignatureLocked(u32 texture_va, const TextureFetch &fetch) {
          1u;
 }
 
+#if defined(__SWITCH2__)
+HostTexture *Switch2DumpSourceLocked(u32 texture_va, const TextureFetch &fetch) {
+  return DumpSourceLocked(texture_va, fetch);
+}
+
+const uint8_t *Switch2TextureGuestLocked(const HostTexture &t, const TextureFetch &fetch, uint32_t &size) {
+  u32 pages[2] = {}, sizes[2] = {};
+  TextureGuestExtent(fetch, pages, sizes);
+  size = 0;
+  if (!pages[0] || !sizes[0])
+    return nullptr;
+  const u32 base = (pages[0] << 12) & 0x1FFFFFFFu;
+  size = std::min<u32>(sizes[0], 0x20000000u - base);
+  return TextureGuestBytes(t, &fetch, pages[0] << 12);
+}
+#endif
+
+REXCVAR_DEFINE_BOOL(tw2de_frame_dump_gpu_only, false, "Game/Diagnostics",
+                    "Frame dump: read back only GPU-written textures of an explicitly requested frame dump, "
+                    "to locate rendering artifacts without writing the game's uploaded art");
+
 void DumpTextureLocked(u32 texture_va, const TextureFetch &fetch, const std::string &dir, int draw) {
+  const bool gpu_only = draw >= 0 && REXCVAR_GET(tw2de_frame_dump_gpu_only);
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled() && !gpu_only)
+    return;
+#endif
   HostTexture *t = DumpSourceLocked(texture_va, fetch);
   if (!t || !t->texture || t->dimension != TextureDimension::Tex2D)
+    return;
+  if (gpu_only && !t->gpu_written)
     return;
   uint32_t block = 1;
   const uint32_t unit = DumpBlockBytes(t->host_format, block);
@@ -2271,7 +2547,7 @@ void DumpTextureLocked(u32 texture_va, const TextureFetch &fetch, const std::str
       src.x_blocks = layout.tail_x_blocks;
       src.y_blocks = layout.tail_y_blocks;
       src.z_offset = layout.tail_z;
-      src.base = GuestPhysicalPtr<const uint8_t>((layout.page << 12) + layout.offset);
+      src.base = TextureGuestBytes(*t, &fetch, (layout.page << 12) + layout.offset);
       if (src.base) {
         std::vector<uint8_t> rows(size_t(grow) * gbh);
         ReadLevel(t->info, fetch, src, gbw, gbh, 1, rows.data(), grow, grow * gbh);
@@ -2411,6 +2687,85 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     fetch = device_fetch;
   if (!fetch.IsTexture())
     return binding;
+
+#if defined(__SWITCH__)
+  // The header stores the CPU address. SetTexture converts it to a GPU address,
+  // and the upload reads GuestPhysicalPtr of that GPU address. A virtual-heap
+  // CPU address does not land on the same host bytes as that physical read.
+  {
+#if defined(__SWITCH2__)
+    if (RexSwitch2DiagnosticsEnabled()) {
+#endif
+    static uint32_t bind_logs = 0;
+    static uint32_t mismatch_logs = 0;
+    static uint32_t virtual_logs = 0;
+    static bool logged_cpu_read = false;
+    if (!logged_cpu_read) {
+      logged_cpu_read = true;
+      RexSwitchBootLog("tex cpu read on");
+      RGPU_INFO("[renut] tex cpu read on");
+    }
+    const u32 cpu = u32(header->Format.dword[1]) & ~0xFFFu;
+    const u32 gpu = fetch.BasePage() << 12;
+    const u8 *cpu_ptr = cpu ? GuestPtr<const u8>(cpu) : nullptr;
+    const u8 *gpu_ptr = GuestPhysicalPtr<const u8>(gpu);
+    const int same = (cpu_ptr && gpu_ptr && cpu_ptr == gpu_ptr) ? 1 : 0;
+    u32 w = 0, h = 0, d = 0;
+    fetch.Size(w, h, d);
+    if (bind_logs < 32) {
+      ++bind_logs;
+      RexSwitchBootLogf(
+          "tex bind %u va=%08X cpu=%08X gpu=%08X %ux%u fmt=%u tiled=%d cpu0=%02X gpu0=%02X same=%d",
+          bind_logs, texture_va, cpu, gpu, w, h, u32(fetch.Format()), fetch.Tiled() ? 1 : 0,
+          cpu_ptr ? cpu_ptr[0] : 0, gpu_ptr ? gpu_ptr[0] : 0, same);
+    }
+    if (!same && mismatch_logs < 16) {
+      ++mismatch_logs;
+      RexSwitchBootLogf(
+          "tex bind mismatch %u va=%08X cpu=%08X gpu=%08X %ux%u fmt=%u tiled=%d cpu0=%02X gpu0=%02X",
+          mismatch_logs, texture_va, cpu, gpu, w, h, u32(fetch.Format()), fetch.Tiled() ? 1 : 0,
+          cpu_ptr ? cpu_ptr[0] : 0, gpu_ptr ? gpu_ptr[0] : 0);
+    }
+    if (cpu >= 0x40000000u && cpu < 0x7F000000u && virtual_logs < 16) {
+      ++virtual_logs;
+      RexSwitchBootLogf(
+          "tex bind virtual %u va=%08X cpu=%08X gpu=%08X %ux%u fmt=%u tiled=%d cpu0=%02X gpu0=%02X same=%d",
+          virtual_logs, texture_va, cpu, gpu, w, h, u32(fetch.Format()), fetch.Tiled() ? 1 : 0,
+          cpu_ptr ? cpu_ptr[0] : 0, gpu_ptr ? gpu_ptr[0] : 0, same);
+      RGPU_INFO("[renut] tex bind virtual {} va={:08X} cpu={:08X} gpu={:08X} {}x{} fmt={} cpu0={:02X} gpu0={:02X} same={}",
+                virtual_logs, texture_va, cpu, gpu, w, h, u32(fetch.Format()), cpu_ptr ? cpu_ptr[0] : 0,
+                gpu_ptr ? gpu_ptr[0] : 0, same);
+    }
+    if ((w >= 1280 && h >= 720) || fetch.Format() == GpuTextureFormat::Fmt8) {
+      static uint32_t movie_logs = 0;
+      if (movie_logs < 16) {
+        ++movie_logs;
+        // The bind line's cpu is the 4 KB page. USM planes start at +0x80, and a
+        // movie texture can too, so sample the header address and a row of it.
+        const u32 cpu_raw = u32(header->Format.dword[1]);
+        const u8 *raw = cpu_raw ? GuestPtr<const u8>(cpu_raw) : nullptr;
+        u32 row_min = 255, row_max = 0;
+        if (raw) {
+          const u32 n = w ? std::min(w, 256u) : 64u;
+          for (u32 i = 0; i < n; ++i) {
+            row_min = std::min(row_min, u32(raw[i]));
+            row_max = std::max(row_max, u32(raw[i]));
+          }
+        }
+        RexSwitchBootLogf(
+            "tex bind movie %u va=%08X cpu=%08X raw=%08X gpu=%08X %ux%u fmt=%u tiled=%d cpu0=%02X raw0=%02X min=%u max=%u gpu0=%02X same=%d",
+            movie_logs, texture_va, cpu, cpu_raw, gpu, w, h, u32(fetch.Format()), fetch.Tiled() ? 1 : 0,
+            cpu_ptr ? cpu_ptr[0] : 0, raw ? raw[0] : 0, row_min, row_max, gpu_ptr ? gpu_ptr[0] : 0, same);
+        RGPU_INFO("[renut] tex bind movie {} va={:08X} cpu={:08X} raw={:08X} gpu={:08X} {}x{} fmt={} raw0={:02X} min={} max={} same={}",
+                  movie_logs, texture_va, cpu, cpu_raw, gpu, w, h, u32(fetch.Format()), raw ? raw[0] : 0, row_min,
+                  row_max, same);
+      }
+    }
+#if defined(__SWITCH2__)
+    }
+#endif
+  }
+#endif
 
   u32 desc[6];
   MaskedDesc(fetch, desc);
@@ -2607,6 +2962,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
   }
   HostTexture &t = *slot;
+  t.cpu_base = u32(header->Format.dword[1]) & ~0xFFFu;
+  t.cpu_mip = u32(header->Format.dword[5]) & ~0xFFFu;
   if (tw2de::renut_gpu::ResolveTraceOn() && t.gpu_written && t.trace_frame != g_frame) {
     t.trace_frame = g_frame;  // tw2de (package 28): tw2de_renut_diag_resolve_trace
     RGPU_INFO("[trace] sample resolved {:08X} ({}x{} levels {} fmt {})", texture_va, t.width, t.height,
@@ -3440,5 +3797,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
 }
 
 } // namespace
+
+u32 g_switch_movie_y_va = 0;
 
 } // namespace renut::gpu

@@ -7,6 +7,7 @@
  */
 
 #include <rex/input/switch/switch_input_driver.h>
+#include <rex/switch_boot_log.h>
 
 #include <algorithm>
 #include <array>
@@ -22,8 +23,18 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/virtual_key.h>
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#endif
 
 #include <switch.h>
+
+#if defined(__SWITCH__)
+extern "C" void Tw2deNoteMenuAPress();
+#if defined(__SWITCH2__)
+extern "C" void Tw2deToggleWalkMeasurement();
+#endif
+#endif
 
 // Face buttons (1.0.1). By default each Switch button acts as the Xbox 360 button with the same
 // letter: A accepts and B goes back, as in other Switch games. With true they go by position, as on
@@ -399,7 +410,60 @@ void SwitchInputDriver::Poll(size_t index) {
   HidAnalogStickState left = padGetStickPos(&slot.pad, 0);
   HidAnalogStickState right = padGetStickPos(&slot.pad, 1);
   if (index == 0) {
+#if defined(__SWITCH__)
+    static uint64_t prev_held = 0;
+    const bool a_now = (held & HidNpadButton_A) != 0;
+    const bool a_before = (prev_held & HidNpadButton_A) != 0;
+    if (a_now && !a_before) {
+      Tw2deNoteMenuAPress();
+#if defined(__SWITCH2__)
+      if (RexSwitch2DiagnosticsEnabled()) {
+#endif
+      RexSwitchBootLogf("A pressed: npad=0x%llx xbox_layout=%d",
+                        static_cast<unsigned long long>(held),
+                        REXCVAR_GET(input_xbox_layout) ? 1 : 0);
+      std::fprintf(stderr, "A pressed: npad=0x%llx xbox_layout=%d\n",
+                   static_cast<unsigned long long>(held),
+                   REXCVAR_GET(input_xbox_layout) ? 1 : 0);
+      std::fflush(stderr);
+      REXLOG_INFO("A pressed: npad=0x{:x} xbox_layout={}", static_cast<unsigned long long>(held),
+                  REXCVAR_GET(input_xbox_layout) ? 1 : 0);
+#if defined(__SWITCH2__)
+      }
+#endif
+    }
+    prev_held = held;
+#endif
     RouteRecording(held, left, right);
+#if defined(__SWITCH2__)
+    // Optional remote test controls. The USB plugin sends digital buttons only.
+    static const bool walk_test = [] {
+      FILE* f = std::fopen("sdmc:/switch/tw2de_walk_test", "rb");
+      if (!f) return false;
+      std::fclose(f);
+      return true;
+    }();
+    if (walk_test) {
+      const bool l = (held & HidNpadButton_StickL) != 0;
+      const bool r = (held & HidNpadButton_StickR) != 0;
+      static bool toggle_before = false;
+      const bool toggle = l && r;
+      if (toggle && !toggle_before) Tw2deToggleWalkMeasurement();
+      toggle_before = toggle;
+      if (l || r) {
+        const int x = int((held & HidNpadButton_Right) != 0) - int((held & HidNpadButton_Left) != 0);
+        const int y = int((held & HidNpadButton_Up) != 0) - int((held & HidNpadButton_Down) != 0);
+        const int speed = (x && y) ? 20000 : 28000;
+        if (!toggle) {
+          HidAnalogStickState& stick = l ? left : right;
+          stick.x = x * speed;
+          stick.y = y * speed;
+        }
+        held &= ~uint64_t(HidNpadButton_StickL | HidNpadButton_StickR | HidNpadButton_Left |
+                          HidNpadButton_Right | HidNpadButton_Up | HidNpadButton_Down);
+      }
+    }
+#endif
   }
   DispatchMenuShortcuts(slot, held);
   X_INPUT_GAMEPAD gamepad{};

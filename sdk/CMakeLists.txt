@@ -118,6 +118,8 @@ if(REXGLUE_PLATFORM_SWITCH)
     set(REX_PLATFORM "switch-arm64")
     # Headers Horizon lacks (netinet/ip.h, endian.h), ahead of everything.
     include_directories(BEFORE SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/switch_compat)
+    # ounce's Switch2.cmake omits the Switch 1 port's _GNU_SOURCE / SPDLOG_NO_TZ_OFFSET.
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/cmake/switch2-ounce-flags.cmake")
 elseif(WIN32)
     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
         set(REX_PLATFORM "win-amd64")

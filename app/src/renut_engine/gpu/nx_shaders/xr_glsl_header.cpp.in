@@ -15,3 +15,16 @@ __asm__(".section .rodata.xr_glsl_header,\"a\"\n"
 
 extern "C" const size_t g_xrGlslHeaderSize;
 extern "C" const size_t g_xrGlslHeaderSize = @XR_SIZE@;
+
+// Switch 2: the same translator header rewritten for plume's Vulkan draw layout.
+__asm__(".section .rodata.xr_vk_glsl_header,\"a\"\n"
+        ".global g_xrVkGlslHeader\n"
+        ".type g_xrVkGlslHeader, %object\n"
+        "g_xrVkGlslHeader:\n"
+        ".incbin \"@XR_VK_HEADER@\"\n"
+        ".byte 0\n"
+        ".size g_xrVkGlslHeader, .-g_xrVkGlslHeader\n"
+        ".previous\n");
+
+extern "C" const size_t g_xrVkGlslHeaderSize;
+extern "C" const size_t g_xrVkGlslHeaderSize = @XR_VK_SIZE@;

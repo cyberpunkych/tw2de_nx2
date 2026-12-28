@@ -23,6 +23,7 @@
 #include <fmt/format.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/switch_boot_log.h>
 
 #include "renut_engine/gpu/tw2de_renut_deko3d.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
@@ -506,8 +507,13 @@ namespace {
 // Before main and before the SDK's constructors (101 is the first priority a program may use; the SDK's own at 101
 // only installs a terminate handler). libnx's services are up: __appInit runs before the constructors.
 __attribute__((constructor(101))) void AppletModeGuard() {
-  if (!RunningAsApplet())
+  const int applet_type = int(appletGetAppletType());
+  RexSwitchBootLogf("constructor 101: applet guard, applet type %d", applet_type);
+  if (!RunningAsApplet()) {
+    RexSwitchBootLog("constructor 101: applet guard, running as application");
     return;
+  }
+  RexSwitchBootLog("constructor 101: applet mode, showing hold-R screen then __libnx_exit");
   ShowAppletModeError("sdmc:/switch/tw2de_nx/assets");
   // Not exit(): the SDK's crash hooks (switch_crash_hooks.c) register an atexit handler that aborts on any exit()
   // outside its own shutdown (diagAbortWithResult), and that abort of the album applet took the HOME menu down
@@ -534,10 +540,12 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
   // live as long as the process), then its own allocator for the compiles (thread_alloc.h: newlib's malloc has one
   // lock, and uam calls it ~670,000 times a shader).
   config.compile_thread_start = [] {
+#if !defined(__SWITCH2__)
     static const char vs[] = "#version 460\nlayout(location = 0) in vec4 pos;\nvoid main() { gl_Position = pos; }\n";
     static const char fs[] = "#version 460\nlayout(location = 0) out vec4 c;\nvoid main() { c = vec4(1.0); }\n";
     uam::compile(uam::Stage::Vertex, vs);
     uam::compile(uam::Stage::Fragment, fs);
+#endif
     ThreadAllocBegin();
   };
   config.compile_thread_end = [] { ThreadAllocEnd(); };
@@ -547,10 +555,23 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
   config.scan_thread_end = [] { ThreadAllocEnd(); };
   config.translate_scope = [](bool on) { ThreadAllocSetActive(on); };
   config.have_dksh = [](uint64_t key) {
+#if defined(__SWITCH2__)
+    // Vulkan reads the store's SPIR-V. There is no DKSH cache to consult.
+    (void)key;
+    return true;
+#else
     static const bool recompile = REXCVAR_GET(tw2de_diag_prepass_recompile);  // tw2de (2026-11-08)
     return !recompile && tw2de::renut_gpu::deko3d::CacheHas(key);
+#endif
   };
-  config.dksh_fast = [](uint64_t key) { return tw2de::renut_gpu::deko3d::CacheIsFast(key); };
+  config.dksh_fast = [](uint64_t key) {
+#if defined(__SWITCH2__)
+    (void)key;
+    return false;
+#else
+    return tw2de::renut_gpu::deko3d::CacheIsFast(key);
+#endif
+  };
   config.retry_failed = REXCVAR_GET(tw2de_prepass_retry_failed);
   config.compile_peak = [] { return ThreadAllocScopePeak(); };  // tw2de (2026-11-08)
   // tw2de (2026-10-21): the variants played (recorded by the renderer), and a release's whole play-through.
@@ -567,9 +588,14 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
   config.store_dksh = [](uint64_t key, const std::vector<uint8_t> &dksh) {
     // tw2de (2026-11-08): the recompile test keeps the cache as it is (the same results, and 600 MB more on the
     // card otherwise).
+#if defined(__SWITCH2__)
+    (void)key;
+    (void)dksh;
+#else
     static const bool recompile = REXCVAR_GET(tw2de_diag_prepass_recompile);
     if (!recompile)
       tw2de::renut_gpu::deko3d::CacheAdd(key, dksh);
+#endif
   };
   // Each compile's wall time and the time its thread was on a core (svcGetInfo ThreadTickCount): wall well above the
   // CPU time means the threads wait (locks: the allocator, Mesa's tables), not compute. Logged every 100 compiles.
@@ -583,7 +609,16 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
     uam::Result r;
     {
       ThreadAllocScope scope;  // uam's allocations from this thread's slabs
+#if defined(__SWITCH2__)
+      // The store already holds SPIR-V. uam's DKSH is the Switch 1 path.
+      (void)pixel;
+      r.dksh.assign(glsl.begin(), glsl.end());
+      r.ok = glsl.size() >= 20 && *reinterpret_cast<const uint32_t *>(glsl.data()) == 0x07230203u;
+      if (!r.ok)
+        r.log = "stored shader is not SPIR-V";
+#else
       r = uam::compile(pixel ? uam::Stage::Fragment : uam::Stage::Vertex, glsl.c_str());
+#endif
     }
     const u64 t1 = armGetSystemTick();
     svcGetInfo(&cpu1, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX);
@@ -601,7 +636,14 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
       u64 used = 0, total = 0;
       svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
       svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+#if defined(__SWITCH2__)
+      const size_t heap_used_mb = size_t(heapGetTotalSize() - heapGetFreeSize()) >> 20;
+      const size_t heap_arena_mb = size_t(heapGetTotalSize()) >> 20;
+#else
       const struct mallinfo mi = mallinfo();
+      const size_t heap_used_mb = size_t(mi.uordblks) >> 20;
+      const size_t heap_arena_mb = size_t(mi.arena) >> 20;
+#endif
       const ThreadAllocStats ts = GetThreadAllocStats();
       config.log(fmt::format("compile: {} done; the last 100 in {:.1f} s ({:.0f} a minute): {:.0f} ms a shader, {:.0f} ms "
                              "of it on a core ({:.0f} % waiting); memory: process {} of {} MB, newlib heap {} MB in use "
@@ -609,7 +651,7 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
                              "above 4 KB {}, odd {}, large {} (largest alignment {}, {} bytes)",
                              n, window, window > 0 ? 6000.0 / window : 0.0, wall_ms, cpu_ms,
                              wall_ms > 0 ? 100.0 * (1.0 - cpu_ms / wall_ms) : 0.0, used >> 20, total >> 20,
-                             size_t(mi.uordblks) >> 20, size_t(mi.arena) >> 20, ts.slabs_live, ts.slab_bytes >> 20,
+                             heap_used_mb, heap_arena_mb, ts.slabs_live, ts.slab_bytes >> 20,
                              ts.blocks_large, ts.frees_remote, ts.align_inactive, ts.align_big, ts.align_odd,
                              ts.align_large, ts.align_max, ts.align_max_size));
     }
@@ -666,6 +708,7 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
   // tw2de (2026-10-23, late specialisation: late_spec.h): every shader's front end, kept next to the store.
   // A store that could not be opened has nothing to make: no pre-pass at every start for it.
   config.have_front_end = [](uint64_t key) { return !FrontEndStore::Get().IsOpen() || FrontEndStore::Get().Has(key); };
+#if !defined(__SWITCH2__)
   if (REXCVAR_GET(tw2de_deko3d_late_spec))
   config.front_end = [&config](bool pixel, const std::string &glsl, std::vector<uint8_t> &bytes, std::string &log) {
     std::string base;
@@ -688,13 +731,16 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
                              double(ticks.exchange(0)) * 1000.0 / double(armGetSystemTickFreq()) / 500.0));
     return ok && !bytes.empty();
   };
+#endif
   config.store_front_end = [](uint64_t key, const std::vector<uint8_t> &bytes) { FrontEndStore::Get().Add(key, bytes); };
   config.front_end_failed = [](uint64_t key) { FrontEndStore::Get().AddFailure(key); };
   // tw2de (2026-10-23): step 3: the last batches to the card, then the DKSH cache's index sorted and written.
   config.finish = [] {
     FrontEndStore::Get().Sync();
     ShaderStore::Get().Sync();
+#if !defined(__SWITCH2__)
     tw2de::renut_gpu::deko3d::SaveShaderCache();
+#endif
   };
   config.log = [](const std::string &line) {
     // tw2de (2026-10-25): the start check's timings in the game log only with log_diagnostics (shader_prepass.log
@@ -711,8 +757,10 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
   // The compiler as the renderer's thread sets it up (plume_deko3d.cpp compileWorker): the same flags, so the DKSH is
   // the one the game would compile.
   const u64 t0 = armGetSystemTick();
+#if !defined(__SWITCH2__)
   uam::setFNXF_XIII_LRFlags(tw2de::renut_gpu::Deko3DUamFlags());
   uam::init(true);
+#endif
   const u64 t1 = armGetSystemTick();
   const bool needed = PrepassNeeded(config);
   const u64 t2 = armGetSystemTick();
@@ -898,7 +946,9 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
                                      : 0.0;
   appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
   ShaderStore::Get().Sync();
+#if !defined(__SWITCH2__)
   tw2de::renut_gpu::deko3d::SaveShaderCache();
+#endif
   const uint32_t compiled = progress.compile_done.load();
   {
     const ThreadAllocStats a = GetThreadAllocStats();

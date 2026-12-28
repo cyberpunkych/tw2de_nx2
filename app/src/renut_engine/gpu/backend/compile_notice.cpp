@@ -27,6 +27,9 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/x
 #include "renut_engine/gpu/nx_shaders/ui_language.h"  // tw2de (2026-10-25)
 #include "cpu/tw2de_lang_pack.h"  // tw2de (2026-10-25): a language pack's text
 #include "host_shaders/notice_ps.deko3d.h"
+#if defined(__SWITCH2__)
+#include "host_shaders/notice_ps.spirv.h"
+#endif
 
 namespace {
 // tw2de (2026-10-25): the notice in the game's language (nx_shaders/ui_language.h; set by the boot menu before the
@@ -63,7 +66,7 @@ constexpr float kFontPx = 17.0f;      // at 720 lines of output; scaled with the
 constexpr int32_t kMarginPx = 12;     // from the top left, at 720 lines
 constexpr int kPad = 2;               // room for the shadow around the text
 constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
-constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_UNORM;  // video.cpp's
+constexpr plume::RenderFormat kSwapChainFormat = renut::gpu::kSwapChainFormat;
 
 struct Notice {
   bool ready = false;

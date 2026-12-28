@@ -66,6 +66,9 @@
 
 #include <rex/cvar.h>
 #include <rex/ppc/func.h>
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#endif
 
 // tw2de: the heartbeat's draw counters (render/draw.cpp).
 extern std::atomic<uint64_t> g_tw2de_draws, g_tw2de_draws_dropped;
@@ -111,6 +114,201 @@ REXCVAR_DEFINE_BOOL(tw2de_diag_bookkeeping_before_present, false, "Game/Diagnost
 using namespace renut::gpu;
 
 bool FnxfXiiiLrLoadFadeHold();  // cpu/tw2de_load_fade_fix.cpp (tw2de_fix_load_fade)
+
+#if defined(__SWITCH__)
+// Menu-state diagnostic: snapshot at Swap, print on the first menu presents.
+extern "C" int Tw2deMenuReached();
+extern "C" int Tw2deMenuDiagArmed();
+extern "C" int Tw2deMenuDiagWindow();
+
+namespace {
+struct MenuPresentState {
+  bool pending = false;
+  u32 win = 0;
+  u32 front = 0;
+  u32 rt = 0;
+  u32 depth = 0;
+  u32 rt_w = 0;
+  u32 rt_h = 0;
+  float vp[4] = {};
+  i32 sc_x1 = 0, sc_y1 = 0, sc_x2 = 0, sc_y2 = 0;
+  u32 clear_count = 0;
+  u32 clear_rt = 0;
+  u32 clear_w = 0;
+  u32 clear_h = 0;
+  u32 clear_flags = 0;
+  float clear_rgba[4] = {};
+  uint64_t draws = 0;
+  uint64_t dropped = 0;
+  float matrix[16] = {};
+};
+
+std::mutex g_menu_present_mutex;
+MenuPresentState g_menu_present[8];
+uint32_t g_menu_present_write = 0;
+uint32_t g_menu_present_read = 0;
+std::atomic<u32> g_menu_clear_count{0};
+std::atomic<u32> g_menu_clear_rt{0};
+std::atomic<u32> g_menu_clear_flags{0};
+std::atomic<u32> g_menu_clear_bits[4];
+uint64_t g_menu_prev_draws = 0;
+uint64_t g_menu_prev_dropped = 0;
+
+float GuestFloat(u32 va) {
+  const auto *word = GuestPtr<const be_u32>(va);
+  if (!word)
+    return 0.0f;
+  const u32 bits = *word;
+  float value = 0.0f;
+  std::memcpy(&value, &bits, 4);
+  return value;
+}
+
+u32 GuestWord(u32 va) {
+  const auto *word = GuestPtr<const be_u32>(va);
+  return word ? u32(*word) : 0;
+}
+
+const char *MatrixKind(const float m[16]) {
+  bool zero = true;
+  bool identity = true;
+  for (int i = 0; i < 16; ++i) {
+    const float expect = (i % 5 == 0) ? 1.0f : 0.0f;
+    if (std::fabs(m[i]) > 1.0e-6f)
+      zero = false;
+    if (std::fabs(m[i] - expect) > 1.0e-4f)
+      identity = false;
+  }
+  if (zero)
+    return "zero";
+  if (identity)
+    return "identity";
+  return "other";
+}
+} // namespace
+
+extern "C" void Tw2deNoteMenuClear(u32 device, u32 flags, const float color[4]) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  u32 rt = 0;
+  if (device)
+    rt = GuestWord(device + d3d::kDeviceOffsetRenderTargets);
+  if (Tw2deMenuDiagArmed()) {
+    static uint32_t logged[2] = {};
+    const int win = Tw2deMenuDiagWindow() ? 1 : 0;
+    if (logged[win] < 16) {
+      ++logged[win];
+      RexSwitchBootLogf("menu clear n=%u win=%s rt=%08X flags=%u color=%.3f,%.3f,%.3f,%.3f", logged[win],
+                        win ? "menu" : "title", rt, flags, color[0], color[1], color[2], color[3]);
+    }
+  }
+  g_menu_clear_rt.store(rt, std::memory_order_relaxed);
+  g_menu_clear_flags.store(flags, std::memory_order_relaxed);
+  for (int i = 0; i < 4; ++i) {
+    u32 bits = 0;
+    std::memcpy(&bits, &color[i], 4);
+    g_menu_clear_bits[i].store(bits, std::memory_order_relaxed);
+  }
+  g_menu_clear_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Tw2deCaptureMenuPresentState(u32 device_va, u32 front_buffer) {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  const uint64_t draws = g_tw2de_draws.load(std::memory_order_relaxed);
+  const uint64_t dropped = g_tw2de_draws_dropped.load(std::memory_order_relaxed);
+  const uint64_t frame_draws = draws - g_menu_prev_draws;
+  const uint64_t frame_dropped = dropped - g_menu_prev_dropped;
+  g_menu_prev_draws = draws;
+  g_menu_prev_dropped = dropped;
+  if (!Tw2deMenuDiagArmed() || !device_va)
+    return;
+
+  MenuPresentState snap;
+  snap.pending = true;
+  snap.win = Tw2deMenuDiagWindow() ? 1u : 0u;
+  snap.front = front_buffer;
+  snap.rt = GuestWord(device_va + d3d::kDeviceOffsetRenderTargets);
+  snap.depth = GuestWord(device_va + d3d::kDeviceOffsetDepthStencil);
+  for (int i = 0; i < 4; ++i)
+    snap.vp[i] = GuestFloat(device_va + 0x32E0 + u32(i) * 4);
+  const u32 tl = GuestWord(device_va + 0x28C4);
+  const u32 br = GuestWord(device_va + 0x28C8);
+  snap.sc_x1 = i32(tl & 0x7FFF);
+  snap.sc_y1 = i32((tl >> 16) & 0x7FFF);
+  snap.sc_x2 = i32(br & 0x7FFF);
+  snap.sc_y2 = i32((br >> 16) & 0x7FFF);
+  snap.clear_count = g_menu_clear_count.exchange(0, std::memory_order_relaxed);
+  snap.clear_rt = g_menu_clear_rt.load(std::memory_order_relaxed);
+  snap.clear_flags = g_menu_clear_flags.load(std::memory_order_relaxed);
+  for (int i = 0; i < 4; ++i) {
+    const u32 bits = g_menu_clear_bits[i].load(std::memory_order_relaxed);
+    std::memcpy(&snap.clear_rgba[i], &bits, 4);
+  }
+  snap.draws = frame_draws;
+  snap.dropped = frame_dropped;
+  for (int i = 0; i < 16; ++i)
+    snap.matrix[i] = GuestFloat(0x8376FF60u + u32(i) * 4);
+  if (snap.rt || snap.clear_rt) {
+    std::lock_guard lock(State().mutex);
+    if (snap.rt) {
+      if (HostSurface *surface = GetHostSurfaceLocked(snap.rt)) {
+        snap.rt_w = surface->width;
+        snap.rt_h = surface->height;
+      }
+    }
+    if (snap.clear_rt) {
+      if (HostSurface *surface = GetHostSurfaceLocked(snap.clear_rt)) {
+        snap.clear_w = surface->width;
+        snap.clear_h = surface->height;
+      }
+    }
+  }
+
+  std::lock_guard lock(g_menu_present_mutex);
+  if (g_menu_present_write - g_menu_present_read < 8)
+    g_menu_present[g_menu_present_write++ % 8] = snap;
+}
+
+extern "C" void Tw2deLogMenuPresentStateLocked() {
+  static uint32_t logged[2] = {};
+  if (!Tw2deMenuDiagArmed())
+    return;
+  MenuPresentState snap;
+  {
+    std::lock_guard lock(g_menu_present_mutex);
+    if (g_menu_present_read == g_menu_present_write)
+      return;
+    snap = g_menu_present[g_menu_present_read++ % 8];
+  }
+  if (!snap.pending)
+    return;
+  const int win = snap.win ? 1 : 0;
+  if (logged[win] >= 8)
+    return;
+  ++logged[win];
+  const u32 resolve_src = SwitchResolvedFromVaLocked(snap.front);
+  RexSwitchBootLogf(
+      "menu present state n=%u win=%s front=%08X rt=%08X %ux%u depth=%08X resolve_src=%08X "
+      "vp=%.3f,%.3f,%.3f,%.3f sc=%d,%d-%d,%d clears=%u clear_rt=%08X %ux%u clear_flags=%u "
+      "clear=%.3f,%.3f,%.3f,%.3f draws=%llu dropped=%llu",
+      logged[win], win ? "menu" : "title", snap.front, snap.rt, snap.rt_w, snap.rt_h, snap.depth, resolve_src,
+      snap.vp[0], snap.vp[1], snap.vp[2], snap.vp[3], snap.sc_x1, snap.sc_y1, snap.sc_x2, snap.sc_y2,
+      snap.clear_count, snap.clear_rt, snap.clear_w, snap.clear_h, snap.clear_flags, snap.clear_rgba[0],
+      snap.clear_rgba[1], snap.clear_rgba[2], snap.clear_rgba[3], (unsigned long long)snap.draws,
+      (unsigned long long)snap.dropped);
+  const float *m = snap.matrix;
+  RexSwitchBootLogf(
+      "menu scaleform matrix n=%u win=%s kind=%s "
+      "%.5f,%.5f,%.5f,%.5f %.5f,%.5f,%.5f,%.5f %.5f,%.5f,%.5f,%.5f %.5f,%.5f,%.5f,%.5f",
+      logged[win], win ? "menu" : "title", MatrixKind(m), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
+      m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+}
+#endif
 
 // tw2de (2026-11-05): the render thread's per-frame bookkeeping (was inline before the present). Requires
 // State().mutex.
@@ -1583,6 +1781,10 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   // its refresh). It still comes before the next frame's commands (one render thread). The diagnostic cvar puts it back
   // before the present.
   const bool bookkeeping_first = REXCVAR_GET(tw2de_diag_bookkeeping_before_present);
+#if defined(__SWITCH__)
+  // Device state is reset after this Swap returns. Snapshot before the present runs.
+  Tw2deCaptureMenuPresentState(device_va, front_buffer);
+#endif
   render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, bookkeeping_first, black] {
     if (rtw::On())
       rtw::g_frame_item_t0 = std::chrono::steady_clock::now();  // tw2de (2026-11-05, [rtwork]): this item so far
@@ -1596,6 +1798,33 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       tw2de::frame_timing::Mark(swap_ordinal, tw2de::frame_timing::kRenderLocked);  // tw2de (2026-11-05)
       std::optional<tw2de::frame_timing::PartScope> front_part(std::in_place, tw2de::frame_timing::kPartFrontBuffer);
       image = FrontBufferImageLocked(front_buffer, scaler.x1, scaler.y1, scaler.x2, scaler.y2);
+#if defined(__SWITCH__)
+      {
+        static uint32_t front_logs = 0;
+        if (front_logs < 8
+#if defined(__SWITCH2__)
+            && RexSwitch2DiagnosticsEnabled()
+#endif
+        ) {
+          ++front_logs;
+          u32 cpu = 0, gpu = 0;
+          if (const auto *header = GuestPtr<const d3d::BaseTexture>(front_buffer)) {
+            cpu = u32(header->Format.dword[1]);
+            gpu = d3d::CpuToGpuAddress(cpu & ~0xFFFu);
+          }
+          const HostTexture *front = FindHostTextureLocked(front_buffer);
+          RexSwitchBootLogf(
+              "front buffer %u va=%08X cpu=%08X gpu=%08X desc=%u written=%d handed=%d %ux%u source=%ux%u draws=%llu dropped=%llu",
+              front_logs, front_buffer, cpu, gpu, image.descriptor,
+              FrontBufferWrittenLocked(front_buffer) ? 1 : 0, front && front->handed_from ? 1 : 0,
+              image.width, image.height, image.source_width, image.source_height,
+              (unsigned long long)g_tw2de_draws.load(), (unsigned long long)g_tw2de_draws_dropped.load());
+          RGPU_INFO("[renut] front buffer {} va={:08X} desc={} written={} handed={} draws={} dropped={}",
+                    front_logs, front_buffer, image.descriptor, FrontBufferWrittenLocked(front_buffer) ? 1 : 0,
+                    front && front->handed_from ? 1 : 0, g_tw2de_draws.load(), g_tw2de_draws_dropped.load());
+        }
+      }
+#endif
       // tw2de (diagnostic, the black frames): a front buffer the GPU did not write this far is shown from guest
       // memory (black), or not at all.
       {
@@ -1649,6 +1878,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     native::RewindRing(native::DeviceAt(device_va));
     rex::ppc::GuestToHostFunction<void>(__imp__sub_82D0BEF8, device_va, 0u);  // D3D::ResetAllState
   }
+#if defined(__SWITCH2__)
+  tw2de::frame_interval::LimitVulkanGameFrame();
+#endif
 }
 
 // void D3DDevice_InsertCallback(D3DDevice*, D3DCALLBACKTYPE, D3DCALLBACK pCallback,

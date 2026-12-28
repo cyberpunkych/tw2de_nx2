@@ -9,13 +9,19 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT REXGLUE_PLATFORM_SWITCH)
-    message(FATAL_ERROR "tw2de builds for the Nintendo Switch only: configure with "
-                        "tools/switch/cmake/switch-devkitA64.cmake (build_switch.py does it)")
+    if(NINTENDO_SWITCH2 OR NINTENDO_SWITCH)
+        set(REXGLUE_PLATFORM_SWITCH ON)
+    else()
+        message(FATAL_ERROR "tw2de builds for the Nintendo Switch only: configure with "
+                            "tools/switch/cmake/switch-devkitA64.cmake or "
+                            "tools/switch/cmake/switch2-ounce.cmake")
+    endif()
 endif()
 
 # Switch toolchain flags (see the measurements behind them in the project's history).
 add_compile_options(-mearly-ra=none -mno-outline-atomics)
 add_link_options(-mearly-ra=none)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/cmake/switch2-ounce-flags.cmake")
 
 # tw2de (2026-10-30): the optimisation level and link-time optimisation (build_switch.py --opt O2|O3 --lto, each
 # such build in a folder of its own). Set before the SDK is added,
@@ -163,6 +169,7 @@ set(TW2DE_SOURCES
     src/cpu/tw2de_scene_size.cpp  # TW2 (2026-11-14): the game's 3D scene at another size (sub_82EF0328)
     src/cpu/tw2de_camera_speed.cpp  # TW2 (2026-11-16): the camera's input from the right stick scaled (sub_82E7A208)
     src/cpu/tw2de_job_check.cpp  # TW2 (2026-11-12): diagnostic of the job worker crash (tw2de_diag_jobs)
+    src/cpu/tw2de_physics_start.cpp  # TW2 Switch 2 (2026-12-25): physics worker waits for its owner
     src/cpu/tw2de_tw2_stubs.cpp  # TW2 (2026-11-12): the names the renderer uses from the files left out
     src/cpu/tw2de_images.cpp  # TW2 (2026-11-12): kept (no hooks; inactive without a language pack / a matching texture)
     src/cpu/tw2de_layouts.cpp  # TW2 (2026-11-12): kept (no hooks; inactive without a language pack / a matching texture)
@@ -220,12 +227,28 @@ endif()
 target_include_directories(tw2de PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/src/core"
     "${REXSDK_DIR}/thirdparty/stb")  # tw2de (2026-10-25): stb_image for the language pack's glyphs
 # tw2de (2026-10-23): native zlib for the game's decompression (src/cpu/tw2de_native_zlib.cpp).
-target_link_libraries(tw2de PRIVATE "${DEVKITPRO}/portlibs/switch/lib/libz.a")
+if(NINTENDO_SWITCH2 AND EXISTS "${DEVKITPRO}/portlibs/switch2/lib/libz.a")
+    target_link_libraries(tw2de PRIVATE "${DEVKITPRO}/portlibs/switch2/lib/libz.a")
+else()
+    target_link_libraries(tw2de PRIVATE "${DEVKITPRO}/portlibs/switch/lib/libz.a")
+endif()
 # TW2 (2026-11-12): the SDK's FFmpeg (src/cpu/tw2de_usm_ffmpeg.cpp: MPEG-1/2 video, ADX)
 if(TARGET libavcodec)
     target_link_libraries(tw2de PRIVATE libavcodec libavutil)
 endif()
-target_include_directories(tw2de PRIVATE "${DEVKITPRO}/portlibs/switch/include")
+if(NINTENDO_SWITCH2)
+    target_include_directories(tw2de PRIVATE "${DEVKITPRO}/portlibs/switch2/include"
+                                            "${DEVKITPRO}/portlibs/switch/include")
+else()
+    target_include_directories(tw2de PRIVATE "${DEVKITPRO}/portlibs/switch/include")
+endif()
+# TW2 (2026-12-25): portlibs/switch/include ships FFmpeg 59 headers and is searched
+# before the vendored tree. The app links the vendored FFmpeg 4.4 libraries, so
+# those headers have to win. Otherwise the movie decoder reads AVFrame and
+# AVCodecContext fields at the wrong offsets and treats clean pictures as damaged.
+if(TARGET libavcodec)
+    target_include_directories(tw2de BEFORE PRIVATE "${REXSDK_DIR}/thirdparty/FFmpeg")
+endif()
 foreach(_dep xxhash)
     if(TARGET ${_dep})
         target_include_directories(tw2de PRIVATE $<TARGET_PROPERTY:${_dep},INTERFACE_INCLUDE_DIRECTORIES>)
@@ -291,6 +314,8 @@ if(IS_DIRECTORY "${TW2DE_TEX_DIR}" OR TW2DE_ROMFS_SHADER_FILES)
         VERBATIM)
     set(TW2DE_ROMFS_ARG ROMFS "${TW2DE_ROMFS_DIR}")
 endif()
+# Switch 2 packages the same NRO0 homebrew container the other ounce ports use.
+# The package is not playable until the console actually starts the Vulkan path.
 rexglue_switch_add_nro(tw2de
     NAME "TW2DE NX"
     AUTHOR "recomp-nx"

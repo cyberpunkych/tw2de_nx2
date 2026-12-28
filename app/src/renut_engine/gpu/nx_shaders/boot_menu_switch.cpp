@@ -99,6 +99,8 @@ REXCVAR_DECLARE(int32_t, tw2de_drs);                    // render/dynamic_resolu
 REXCVAR_DECLARE(int32_t, tw2de_drs_min);                // render/dynamic_resolution.cpp (2026-11-08)
 REXCVAR_DECLARE(bool, input_xbox_layout);  // sdk/src/input/switch/switch_input_driver.cpp (2026-12-19)
 
+REXCVAR_DEFINE_BOOL(tw2de_fps_overlay, true, "Game/Diagnostics",
+                    "Show the FPS counter and frame-time graph on Switch 2");
 REXCVAR_DEFINE_BOOL(tw2de_diag_boot_menu_languages, false, "Game/Diagnostics",
                     "Diagnostic (TW2, 2026-11-14): the boot menu lists every language of the game, also those "
                     "whose text file is not in assets/Data, so that the menu's own text can be looked at in each. "
@@ -144,6 +146,7 @@ struct Settings {
   int upscaler = 0;
   // tw2de (2026-12-19): the Xbox controller layout row: input_xbox_layout (No by default).
   bool xbox_layout = false;
+  bool fps_overlay = true;
 };
 constexpr int kShared = 2;  // the Shared graphics settings page (after kHandheld and kDocked)
 
@@ -993,9 +996,16 @@ void BuildChoices() {
   // TW2 (2026-11-12): the game's languages whose text file is there (English when none is: no game files yet).
   for (const GameLanguage &g : kGameLanguages) {
     std::error_code ec;
-    if (!REXCVAR_GET(tw2de_diag_boot_menu_languages) &&
-        !std::filesystem::exists(tw2de::renut_gpu::NextToExecutable(std::string("assets/Data/") + g.file + "0.w2strings"),
-                                 ec))
+    const std::string language_file = std::string(g.file) + "0.w2strings";
+    // The Switch game reads its assets from this fixed folder (tw2de_app.h).
+    bool available = std::filesystem::exists(
+        std::filesystem::path("/switch/tw2de_nx/assets/Data") / language_file, ec);
+    if (!available) {
+      ec.clear();
+      available = std::filesystem::exists(
+          tw2de::renut_gpu::NextToExecutable("assets/Data/" + language_file), ec);
+    }
+    if (!REXCVAR_GET(tw2de_diag_boot_menu_languages) && !available)
       continue;
     Choice c{g.key, g.name, g.xbox, "", kStrings[g.menu], kAchStrings[g.menu], g.menu};
     c.game_code = g.code;
@@ -1128,6 +1138,10 @@ bool Load(Settings &s) {
       (key.back() == 'x' ? s.camera_x : s.camera_y) = std::clamp(std::atoi(value.c_str()), 0, 100);
       continue;
     }
+    if (key == "fps_overlay") {
+      s.fps_overlay = !(value == "off" || value == "no" || value == "false" || value == "0");
+      continue;
+    }
     if (key == "xbox_layout") {  // tw2de (2026-12-19)
       s.xbox_layout = value == "yes" || value == "true" || value == "on" || value == "1";
       continue;
@@ -1212,6 +1226,9 @@ void Save(const Settings &s) {
                "camera_speed_y = %d\n"
                "xbox_layout = %s\n",  // tw2de (2026-12-19)
                g_choices[s.language].key.c_str(), s.camera_x, s.camera_y, s.xbox_layout ? "yes" : "no");
+#if defined(__SWITCH2__)
+  std::fprintf(f, "fps_overlay = %s\n", s.fps_overlay ? "on" : "off");
+#endif
   // tw2de (2026-12-02): the Shared page's (no prefix).
   std::fprintf(f, "%s = %s\n%s = %s\n", kAaKey,
                kGameVideoFixed ? (s.aa == kAaFsr3 ? "fsr3" : s.aa == 0 ? "off" : "fxaa") : kAaKeys[s.aa], kUpscalerKey,
@@ -1276,6 +1293,7 @@ void Apply(const Settings &settings) {
   // tw2de (2026-12-19): the face buttons by position or by letter; before the button pictures are made (they read it
   // once: cpu/tw2de_switch_buttons.cpp, cpu/tw2de_switch_ui.cpp), so the two agree.
   REXCVAR_SET(input_xbox_layout, settings.xbox_layout);
+  REXCVAR_SET(tw2de_fps_overlay, settings.fps_overlay);
   REXCVAR_SET(tw2de_render_720p, false);
   // tw2de (2026-12-03, as FNXF XIII-2; the user: "change steps in TW2DE to match how it works in XIII-2"): the
   // game's scene is made once, so it is the larger of the two pages' resolutions (the rows are in the order of their
@@ -1511,7 +1529,11 @@ std::string IntervalText(const Strings &t, int n) {
 
 // tw2de (2026-12-19): kRowXbox, the Xbox controller layout (Left / Right: Yes / No).
 enum Row {
-  kRowLanguage, kRowHandheld, kRowDocked, kRowShared, kRowXbox, kRowAchievements, kRowReset, kRowStart, kRowCount
+  kRowLanguage, kRowHandheld, kRowDocked, kRowShared, kRowXbox,
+#if defined(__SWITCH2__)
+  kRowFps,
+#endif
+  kRowAchievements, kRowReset, kRowStart, kRowCount
 };
 // tw2de (2026-11-07): the rows of a mode's settings page.
 // tw2de (2026-12-02): a mode's page has Frame interval, Resolution and Dynamic resolution; the Shared page
@@ -1709,6 +1731,9 @@ bool ShowMenu(Settings &s, PadState &pad) {
           break;
         }
         case kRowXbox: s.xbox_layout = !s.xbox_layout; break;  // tw2de (2026-12-19)
+#if defined(__SWITCH2__)
+        case kRowFps: s.fps_overlay = !s.fps_overlay; break;
+#endif
         default: break;
         }
         dirty = true;
@@ -1838,6 +1863,11 @@ bool ShowMenu(Settings &s, PadState &pad) {
         m.rows.push_back({t.docked, "", true});
         m.rows.push_back({t.shared, "", true});  // tw2de (2026-12-02)
         m.rows.push_back({t.xbox_layout, s.xbox_layout ? t.yes : t.no, true});  // tw2de (2026-12-19)
+#if defined(__SWITCH2__)
+        const bool russian_menu = g_choices[s.language].base == 8;
+        m.rows.push_back({russian_menu ? "Счётчик FPS и график" : "FPS counter and graph",
+                          s.fps_overlay ? t.on : t.off, true});
+#endif
         m.rows.push_back({g_choices[s.language].ach.row, "", true});  // tw2de (2026-10-28)
         m.rows.push_back({t.reset, "", true});
         m.rows.push_back({t.start, "", true});
@@ -1851,7 +1881,12 @@ bool ShowMenu(Settings &s, PadState &pad) {
           m.note = std::string(t.note_docked) + (docked_now == kDocked ? t.current : "");
           break;
         case kRowShared: m.note = t.note_shared; break;  // tw2de (2026-12-02)
-        case kRowXbox: m.note = t.note_xbox_layout; break;  // tw2de (2026-12-19)
+        case kRowXbox: m.note = t.note_xbox_layout; break;
+#if defined(__SWITCH2__)
+        case kRowFps:
+          m.note = russian_menu ? "Показывать FPS и время каждого кадра." : "Show FPS and the time of each frame.";
+          break;
+#endif  // tw2de (2026-12-19)
         case kRowAchievements: m.note = g_choices[s.language].ach.note_row; break;
         case kRowReset: m.note = t.note_reset; break;
         default: m.note = t.note_start; break;

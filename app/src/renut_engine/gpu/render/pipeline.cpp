@@ -574,7 +574,12 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
 constexpr char kListMagic[4] = {'R', 'N', 'P', 'L'};
 // tw2de: 2, the key's bool words (tw2de_gpu_bool_spec); 3, output_trim; 4, alpha_func (a version 3 list is kept,
 // LoadList).
+#if defined(__SWITCH2__)
+// Discard pipelines recorded with renumbered vertex inputs and diagnostic copy blending.
+constexpr u32 kListVersion = 5;
+#else
 constexpr u32 kListVersion = 4;
+#endif
 constexpr u32 kListV3KeySize = 184;  // the key up to output_trim
 
 struct ListHeader {
@@ -912,7 +917,11 @@ std::vector<std::unique_ptr<Job>> LoadBinaryList(const std::filesystem::path &pa
   // tw2de (2026-10-18): a version 3 list (before alpha_func): its keys get the fields after output_trim as 0 (the
   // generic pipelines, which the specialised ones draw with until they are built), and the file is written again as
   // version 4.
+#if defined(__SWITCH2__)
+  const bool v3 = false;
+#else
   const bool v3 = header_ok && header.version == 3 && header.key_size == kListV3KeySize;
+#endif
   if (!valid && !v3)
     return jobs;
   std::vector<char> converted;
@@ -997,8 +1006,17 @@ std::vector<std::unique_ptr<Job>> LoadList() {
     if (!header) {
       // Another version (or not a list): put aside, a new one is started.
       std::filesystem::rename(path, path.string() + ".old", ec);
-      RGPU_INFO("Pipeline list {}: another version or not a list, kept as {}.old; a new one is started", path.string(),
-                path.string());
+#if defined(__SWITCH2__)
+      // The card cannot rename over an existing backup.
+      if (ec) {
+        std::ofstream fresh(path, std::ios::binary | std::ios::trunc);
+        const std::string new_header = ListHeaderLine();
+        fresh.write(new_header.data(), std::streamsize(new_header.size()));
+        if (!fresh)
+          RGPU_WARN("Pipeline list {} cannot be reset", path.string());
+      }
+#endif
+      RGPU_INFO("Pipeline list {}: another version or not a list; a new one is started", path.string());
       seen.clear();
       jobs.clear();
     } else {

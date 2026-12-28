@@ -140,23 +140,60 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_PHYS_HOST_OFFSET(addr) 0u
 #endif
 
+#if REX_PLATFORM_SWITCH
+#if defined(__SWITCH2__)
+// One offset per 16 MB: every translation boundary is aligned to 16 MB.
+struct RexGuestFoldTable {
+  u32 offset[256]{};
+  constexpr RexGuestFoldTable() {
+    for (u32 i = 0; i < 256; ++i) {
+      const u32 addr = i << 24;
+      if (addr >= 0xE0000000u) offset[i] = 0xC0001000u;
+      else if (addr >= 0xC0000000u) offset[i] = 0xE0000000u;
+      else if (addr >= 0xA0000000u) offset[i] = 0;
+      else if (addr >= 0x90000000u) offset[i] = 0xF0000000u;
+      else if (addr >= 0x80000000u) offset[i] = 0;
+      else if (addr >= 0x7F000000u) offset[i] = 0x21000000u;
+    }
+  }
+};
+inline constexpr RexGuestFoldTable kRexGuestFoldTable{};
+
+__attribute__((always_inline)) static inline u32 RexGuestFold(u32 addr) {
+  if (__builtin_expect(addr < 0x7F000000u, 1)) return addr;
+  return addr + kRexGuestFoldTable.offset[addr >> 24];
+}
+#else
+static inline u32 RexGuestFold(u32 addr) {
+  if (addr >= 0xE0000000u) return addr - 0x40000000u + 0x1000u;
+  if (addr >= 0xC0000000u) return addr - 0x20000000u;
+  if (addr >= 0xA0000000u) return addr;
+  if (addr >= 0x90000000u) return addr - 0x10000000u;
+  if (addr >= 0x80000000u) return addr;
+  if (addr >= 0x7F000000u) return addr + 0x21000000u;
+  return addr;
+}
+#endif
+#define REX_RAW_ADDR(x) (base + RexGuestFold((u32)(x)))
+#else
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
+#endif
 // dcbt / dcbtst with the generator's dcbt_prefetch option: the host's prefetch of the same address.
 #ifndef REX_PREFETCH
 #define REX_PREFETCH(x, write) __builtin_prefetch((const void*)REX_RAW_ADDR(x), (write))
 #endif
 
-#define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
-#define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
-#define REX_LOAD_U32(x) __builtin_bswap32(*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
-#define REX_LOAD_U64(x) __builtin_bswap64(*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))
+#define REX_LOAD_U8(x) (*(volatile u8*)REX_RAW_ADDR(x))
+#define REX_LOAD_U16(x) __builtin_bswap16(*(volatile u16*)REX_RAW_ADDR(x))
+#define REX_LOAD_U32(x) __builtin_bswap32(*(volatile u32*)REX_RAW_ADDR(x))
+#define REX_LOAD_U64(x) __builtin_bswap64(*(volatile u64*)REX_RAW_ADDR(x))
 #define REX_LOAD_STRING(x, len) \
-  std::string_view(reinterpret_cast<const char*>(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)), (len))
+  std::string_view(reinterpret_cast<const char*>(REX_RAW_ADDR(x)), (len))
 
-#define REX_STORE_U8(x, y)  (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = (y))
-#define REX_STORE_U16(x, y) (*(volatile u16*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap16(y))
-#define REX_STORE_U32(x, y) (*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
-#define REX_STORE_U64(x, y) (*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+#define REX_STORE_U8(x, y)  (*(volatile u8*)REX_RAW_ADDR(x) = (y))
+#define REX_STORE_U16(x, y) (*(volatile u16*)REX_RAW_ADDR(x) = __builtin_bswap16(y))
+#define REX_STORE_U32(x, y) (*(volatile u32*)REX_RAW_ADDR(x) = __builtin_bswap32(y))
+#define REX_STORE_U64(x, y) (*(volatile u64*)REX_RAW_ADDR(x) = __builtin_bswap64(y))
 
 // Mass Effect diet (codegen option dform_disp_split): D-form accesses pass the register and the signed
 // displacement apart, so the address is base + zext(reg) + disp (one add shared by neighbouring accesses, the
@@ -173,7 +210,11 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_STORE_D_U32(r, d, y) REX_STORE_U32((u32)(r) + (d), y)
 #define REX_STORE_D_U64(r, d, y) REX_STORE_U64((u32)(r) + (d), y)
 #else
+#if REX_PLATFORM_SWITCH
+#define REX_ADDR_D(r, d) (base + RexGuestFold((u32)((u32)(r) + (u32)(d))))
+#else
 #define REX_ADDR_D(r, d) (base + (uint64_t)(u32)(r) + (int64_t)(d))
+#endif
 #define REX_LOAD_D_U8(r, d) (*(volatile u8*)REX_ADDR_D(r, d))
 #define REX_LOAD_D_U16(r, d) __builtin_bswap16(*(volatile u16*)REX_ADDR_D(r, d))
 #define REX_LOAD_D_U32(r, d) __builtin_bswap32(*(volatile u32*)REX_ADDR_D(r, d))
@@ -199,7 +240,7 @@ extern PPCFuncMapping PPCFuncMappings[];
       rex::runtime::MMIOHandler::global_handler()->CheckStore(_mmio_addr,                  \
                                                               static_cast<u32>(val));      \
     } else {                                                                               \
-      *(volatile u8*)(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) = (val);       \
+      *(volatile u8*)(REX_RAW_ADDR(_mmio_addr)) = (val);       \
     }                                                                                      \
   } while (0)
 
@@ -210,7 +251,7 @@ extern PPCFuncMapping PPCFuncMappings[];
       rex::runtime::MMIOHandler::global_handler()->CheckStore(_mmio_addr,                  \
                                                               static_cast<u32>(val));      \
     } else {                                                                               \
-      *(volatile u16*)(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =             \
+      *(volatile u16*)(REX_RAW_ADDR(_mmio_addr)) =             \
           __builtin_bswap16(val);                                                          \
     }                                                                                      \
   } while (0)
@@ -222,7 +263,7 @@ extern PPCFuncMapping PPCFuncMappings[];
       rex::runtime::MMIOHandler::global_handler()->CheckStore(_mmio_addr,                  \
                                                               static_cast<u32>(val));      \
     } else {                                                                               \
-      *(volatile u32*)(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =             \
+      *(volatile u32*)(REX_RAW_ADDR(_mmio_addr)) =             \
           __builtin_bswap32(val);                                                          \
     }                                                                                      \
   } while (0)
@@ -237,7 +278,7 @@ extern PPCFuncMapping PPCFuncMappings[];
       rex::runtime::MMIOHandler::global_handler()->CheckStore(_mmio_addr + 4,                     \
                                                               static_cast<u32>(_v64));            \
     } else {                                                                                      \
-      *(volatile u64*)(base + _mmio_addr + REX_PHYS_HOST_OFFSET(_mmio_addr)) =                    \
+      *(volatile u64*)(REX_RAW_ADDR(_mmio_addr)) =                    \
           __builtin_bswap64(val);                                                                 \
     }                                                                                             \
   } while (0)
@@ -248,7 +289,7 @@ extern PPCFuncMapping PPCFuncMappings[];
     rex::runtime::MMIOHandler::global_handler()->CheckLoad(addr, &_v); \
     static_cast<u8>(_v);                                               \
   })                                                                   \
-                          : *(volatile u8*)(base + (addr) + REX_PHYS_HOST_OFFSET(addr)))
+                          : *(volatile u8*)(REX_RAW_ADDR(addr)))
 
 #define REX_MM_LOAD_U16(addr)                                                 \
   (REX_IS_MMIO_ADDR(addr)                                                     \
@@ -257,7 +298,7 @@ extern PPCFuncMapping PPCFuncMappings[];
            rex::runtime::MMIOHandler::global_handler()->CheckLoad(addr, &_v); \
            static_cast<u16>(_v);                                              \
          })                                                                   \
-       : __builtin_bswap16(*(volatile u16*)(base + (addr) + REX_PHYS_HOST_OFFSET(addr))))
+       : __builtin_bswap16(*(volatile u16*)(REX_RAW_ADDR(addr))))
 
 #define REX_MM_LOAD_U32(addr)                                                 \
   (REX_IS_MMIO_ADDR(addr)                                                     \
@@ -266,7 +307,7 @@ extern PPCFuncMapping PPCFuncMappings[];
            rex::runtime::MMIOHandler::global_handler()->CheckLoad(addr, &_v); \
            _v;                                                                \
          })                                                                   \
-       : __builtin_bswap32(*(volatile u32*)(base + (addr) + REX_PHYS_HOST_OFFSET(addr))))
+       : __builtin_bswap32(*(volatile u32*)(REX_RAW_ADDR(addr))))
 
 #define REX_MM_LOAD_U64(addr)                                                        \
   (REX_IS_MMIO_ADDR(addr)                                                            \
@@ -276,7 +317,7 @@ extern PPCFuncMapping PPCFuncMappings[];
            rex::runtime::MMIOHandler::global_handler()->CheckLoad((addr) + 4, &_lo); \
            (static_cast<u64>(_hi) << 32) | _lo;                                      \
          })                                                                          \
-       : __builtin_bswap64(*(volatile u64*)(base + (addr) + REX_PHYS_HOST_OFFSET(addr))))
+       : __builtin_bswap64(*(volatile u64*)(REX_RAW_ADDR(addr))))
 
 //=============================================================================
 // Function Dispatch

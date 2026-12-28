@@ -28,6 +28,7 @@
 // the original on a host that switches the flush mode (switch_flush_mode_fixed off): this code never writes FPCR.
 #pragma once
 
+#include <rex/system/guest_fold.h>
 #include <arm_neon.h>
 
 #include <cmath>
@@ -42,7 +43,7 @@ namespace tw2de::native_reverb {
 
 inline uint32_t LU(const uint8_t *base, uint32_t ea) {
   uint32_t u;
-  std::memcpy(&u, base + ea, 4);
+  std::memcpy(&u, rex::memory::GuestHookPtr(base, ea), 4);
   return __builtin_bswap32(u);
 }
 inline float LF(const uint8_t *base, uint32_t ea) {
@@ -54,7 +55,7 @@ inline float LF(const uint8_t *base, uint32_t ea) {
 inline void Card(uint8_t *base, uint32_t ea) { base[ea >> 12] = 0; }  // the store card (REX_CARD)
 inline void SU(uint8_t *base, uint32_t ea, uint32_t v) {
   v = __builtin_bswap32(v);
-  std::memcpy(base + ea, &v, 4);
+  std::memcpy(rex::memory::GuestHookPtr(base, ea), &v, 4);
   Card(base, ea);
 }
 inline void SF(uint8_t *base, uint32_t ea, float f) {
@@ -63,16 +64,16 @@ inline void SF(uint8_t *base, uint32_t ea, float f) {
   SU(base, ea, u);
 }
 inline void SB(uint8_t *base, uint32_t ea, uint8_t v) {
-  base[ea] = v;
+  (*rex::memory::GuestHookPtr(base, ea)) = v;
   Card(base, ea);
 }
 // lvx128 / stvx128: the address rounded down to 16, lane i = the guest's word i.
 inline float32x4_t LV(const uint8_t *base, uint32_t ea) {
-  return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base + (ea & ~0xFu))));
+  return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(rex::memory::GuestHookPtr(base, (ea & ~0xFu)))));
 }
 inline void SV(uint8_t *base, uint32_t ea, float32x4_t v) {
   ea &= ~0xFu;
-  vst1q_u8(base + ea, vrev32q_u8(vreinterpretq_u8_f32(v)));
+  vst1q_u8(rex::memory::GuestHookPtr(base, ea), vrev32q_u8(vreinterpretq_u8_f32(v)));
   Card(base, ea);
 }
 // fmadds: a * b + c, fused in double, rounded to single (the generated code's double(float(std::fma(...)))).
@@ -99,7 +100,13 @@ inline bool Reverb(PPCContext &ctx, uint8_t *base) {
     return false;
   // The state (8 floats) and work (6 vectors) areas: wherever they are, not over the fields kept in locals here.
   const uint32_t state = LU(base, self + 500), work = LU(base, self + 504);
-  const auto apart = [](uint32_t a, uint32_t an, uint32_t b, uint32_t bn) { return a + an <= b || b + bn <= a; };
+  const auto apart = [](uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
+#if REX_PLATFORM_SWITCH
+    a = rex::memory::GuestFoldOffset(a);
+    b = rex::memory::GuestFoldOffset(b);
+#endif
+    return a + an <= b || b + bn <= a;
+  };
   if ((state & 0xF) != 0 || (work & 0xF) != 0 || !apart(state, 32, work, 96) || !apart(state, 32, self, 244) ||
       !apart(state, 32, self + 500, 952) || !apart(work, 96, self, 244) || !apart(work, 96, self + 500, 952))
     return false;

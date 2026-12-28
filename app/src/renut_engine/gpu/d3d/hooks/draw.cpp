@@ -267,9 +267,16 @@ u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u3
 // A clear: the renderer's, recorded or queued, then N&B's device work.
 // whole_target: BeginTiling's, of one tile's worth of EDRAM, which on the
 // host is the whole tiled target.
+#if defined(__SWITCH__)
+extern "C" void Tw2deNoteMenuClear(u32 device, u32 flags, const float color[4]);
+#endif
+
 void Clear(u32 device, u32 flags, const ClearRect *rect, const float color[4], float z,
            u32 stencil, bool whole_target) {
   NoteHook(device, 3);  // tw2de (2026-10-26, diagnostic)
+#if defined(__SWITCH__)
+  Tw2deNoteMenuClear(device, flags, color);
+#endif
   const ClearRect *host_rect = whole_target ? nullptr : rect;
   if (IsRecordingCommandBuffer(device))
     RecordClear(device, flags, host_rect, color, z, stencil);

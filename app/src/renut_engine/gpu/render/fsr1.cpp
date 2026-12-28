@@ -30,6 +30,10 @@ REXCVAR_DEFINE_DOUBLE(tw2de_fsr1_sharpness, 0.0, "Game/Enhancements",
 
 #include "host_shaders/fsr1_rcas_ps.deko3d.h"
 #include "host_shaders/fullscreen_vs.deko3d.h"
+#if defined(__SWITCH2__)
+#include "host_shaders/fsr1_rcas_ps.spirv.h"
+#include "host_shaders/fullscreen_vs.spirv.h"
+#endif
 
 namespace renut::gpu {
 namespace {

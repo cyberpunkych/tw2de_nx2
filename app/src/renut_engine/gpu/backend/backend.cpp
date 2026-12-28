@@ -12,6 +12,9 @@
 #include <vector>
 
 #include <rex/cvar.h>
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#endif
 
 // tw2de (2026-10-23): RENUT_VULKAN 0 in a Switch build without the Vulkan driver (TW2DE_SWITCH_NO_VULKAN, deko3d
 // only): plume's Vulkan back end is not in that build (thirdparty/plume/CMakeLists.txt), and every Vulkan branch here,
@@ -73,6 +76,9 @@ Backend ResolveBackend() {
     if (REXCVAR_GET(log_diagnostics)) RGPU_WARN("renut_gpu_backend = \"{}\" needs Vulkan, which this build does not have: deko3d instead",
               REXCVAR_GET(renut_gpu_backend));
   return Backend::Deko3D;
+#elif defined(__SWITCH2__)
+  // Switch 2 graphics are OunceVK. deko3d remains compiled until the Vulkan path boots.
+  return Backend::Vulkan;
 #elif defined(PLUME_DEKO3D)
   return REXCVAR_GET(renut_gpu_backend) == "deko3d" ? Backend::Deko3D : Backend::Vulkan;
 #else
@@ -270,10 +276,17 @@ void EnableVulkanDebugLayers() {
 
 // After plume loaded the Vulkan functions (plume::CreateVulkanInterface).
 void RouteVulkanPipelineCreation() {
+#if defined(PLUME_SWITCH_OUNCEVK)
+  // OunceVK exports vkCreateGraphicsPipelines as a function. The volk hook
+  // cannot replace that symbol, so blend-constant routing stays off until
+  // plume calls through a function pointer.
+  g_create_graphics_pipelines = vkCreateGraphicsPipelines;
+#else
   if (!vkCreateGraphicsPipelines || vkCreateGraphicsPipelines == CreateGraphicsPipelines)
     return;
   g_create_graphics_pipelines = vkCreateGraphicsPipelines;
   vkCreateGraphicsPipelines = CreateGraphicsPipelines;
+#endif
 }
 #endif  // RENUT_VULKAN
 
@@ -320,7 +333,21 @@ std::unique_ptr<plume::RenderInterface> CreateRenderInterface() {
 #else
   if (REXCVAR_GET(renut_vulkan_debug_layers))
     EnableVulkanDebugLayers();
+#if defined(__SWITCH__)
+  RexSwitchBootLog("Vulkan: creating interface");
+#endif
   auto render_interface = plume::CreateVulkanInterface();
+  if (!render_interface) {
+    RGPU_ERROR("Vulkan interface creation failed");
+#if defined(__SWITCH__)
+    RexSwitchBootLog("Vulkan: interface creation failed");
+#endif
+  } else {
+    RGPU_INFO("Vulkan interface created");
+#if defined(__SWITCH__)
+    RexSwitchBootLog("Vulkan: interface created");
+#endif
+  }
   if (render_interface)
     RouteVulkanPipelineCreation();
   return render_interface;

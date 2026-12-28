@@ -21,6 +21,7 @@
 //    - TW2 (2026-12-19) by letter, the quick-time prompts are shown where their buttons are on the Switch's pad (A right,
 //      B bottom, X top, Y left), not the Xbox 360's: globals\gui\hud.swf (tw2de_switch_ui_core.cpp PatchQtaFrames).
 // tools/tests/tw2_switch_ui_test.cpp and tw2_switch_ui_check.py build and check the same view on a PC.
+#include <rex/system/guest_fold.h>
 #include "cpu/tw2de_switch_ui.h"
 
 #include "cpu/tw2de_lang_pack.h"  // DecodePng
@@ -61,14 +62,14 @@ extern "C" REX_FUNC(sub_82E61580) {
     __imp__sub_82E61580(ctx, base);
     return;
   }
-  uint8_t *code = base + ctx.r4.u32 + 0x18;
+  uint8_t *code = rex::memory::GuestHookPtr(base, ctx.r4.u32 + 0x18);
   const uint32_t next = (uint32_t(code[0]) << 24 | uint32_t(code[1]) << 16 | uint32_t(code[2]) << 8 | code[3]) + 1;
   code[0] = uint8_t(next >> 24);
   code[1] = uint8_t(next >> 16);
   code[2] = uint8_t(next >> 8);
   code[3] = uint8_t(next);
   if (const uint32_t result = ctx.r5.u32)
-    base[result] = 0;
+    (*rex::memory::GuestHookPtr(base, result)) = 0;
 }
 
 namespace tw2de {

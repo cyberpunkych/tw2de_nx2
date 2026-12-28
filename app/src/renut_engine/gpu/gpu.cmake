@@ -42,10 +42,16 @@ add_library(renut_smolv STATIC "${RENUT_SMOLV_DIR}/smolv.cpp")
 target_include_directories(renut_smolv PUBLIC "${RENUT_SMOLV_DIR}")
 set_target_properties(renut_smolv PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# Switch 2 / OunceVK: the same deko3d GLSL, rewritten as Vulkan GLSL and compiled to SPIR-V at build time.
+find_program(TW2DE_PYTHON3 NAMES python3 python NO_CMAKE_FIND_ROOT_PATH)
+find_program(TW2DE_GLSLANG NAMES glslangValidator NO_CMAKE_FIND_ROOT_PATH)
+find_program(TW2DE_SPIRV_VAL NAMES spirv-val NO_CMAKE_FIND_ROOT_PATH)
+
 # renut_host_shader(<target> <stem> <profile>): tw2de (2026-10-23): plume's deko3d back end takes the GLSL of
 # shaders/deko3d/<stem>.glsl, which the console compiles itself with uam (as the game's shaders); no SPIR-V or DXIL in
 # the NRO. tw2de (2026-11-06): and its DKSH, made with uam at build time, in the NRO's romfs (below). app/cmake/tw2de_glsl_blob.cmake wraps the text in plume's
 # Deko3DShaderBlob, as host_shaders/<stem>.deko3d.h (g_<stem>_deko3d).
+# Switch 2 also emits host_shaders/<stem>.spirv.h (g_<stem>_spirv) for OunceVK.
 function(renut_host_shader TARGET STEM PROFILE)
     set(glsl "${RENUT_GPU_DIR}/shaders/deko3d/${STEM}.glsl")
     if(NOT EXISTS "${glsl}")
@@ -124,6 +130,40 @@ function(renut_host_shader TARGET STEM PROFILE)
         target_sources(${TARGET} PRIVATE "${dksh}")
         set_property(GLOBAL APPEND PROPERTY TW2DE_ROMFS_SHADERS "${dksh}")
         set(TW2DE_ROMFS_SHADER_DIR "${shader_dir}" CACHE INTERNAL "")
+    endif()
+    if(NINTENDO_SWITCH2)
+        if(NOT TW2DE_PYTHON3 OR NOT TW2DE_GLSLANG)
+            message(FATAL_ERROR "Switch 2 host shaders need python3 and glslangValidator on the build host")
+        endif()
+        if(stage EQUAL 0)
+            set(vk_stage vert)
+        elseif(stage EQUAL 3)
+            set(vk_stage geom)
+        elseif(stage EQUAL 4)
+            set(vk_stage frag)
+        else()
+            set(vk_stage comp)
+        endif()
+        set(vk_glsl "${RENUT_GPU_GEN_DIR}/host_shaders/${STEM}.vk.glsl")
+        set(vk_spv "${RENUT_GPU_GEN_DIR}/host_shaders/${STEM}.spv")
+        set(vk_hdr "${RENUT_GPU_GEN_DIR}/host_shaders/${STEM}.spirv.h")
+        set(vk_convert "${CMAKE_SOURCE_DIR}/cmake/tw2de_vulkan_glsl.py")
+        set(vk_wrap "${CMAKE_SOURCE_DIR}/cmake/tw2de_spirv_header.cmake")
+        set(vk_val_cmd "")
+        if(TW2DE_SPIRV_VAL)
+            set(vk_val_cmd COMMAND "${TW2DE_SPIRV_VAL}" "${vk_spv}")
+        endif()
+        add_custom_command(
+            OUTPUT "${vk_hdr}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${RENUT_GPU_GEN_DIR}/host_shaders"
+            COMMAND "${TW2DE_PYTHON3}" "${vk_convert}" "${glsl}" "${vk_glsl}" --stem "${STEM}"
+            COMMAND "${TW2DE_GLSLANG}" -V --target-env vulkan1.2 -S ${vk_stage} -o "${vk_spv}" "${vk_glsl}"
+            ${vk_val_cmd}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${vk_spv} -DSTEM=${STEM} -DOUT=${vk_hdr} -P "${vk_wrap}"
+            DEPENDS "${glsl}" "${vk_convert}" "${vk_wrap}"
+            COMMENT "Compiling host shader ${STEM} to SPIR-V"
+            VERBATIM)
+        target_sources(${TARGET} PRIVATE "${vk_hdr}")
     endif()
 endfunction()
 

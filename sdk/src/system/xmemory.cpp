@@ -23,6 +23,10 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/switch_boot_log.h>
+#endif
 #include <rex/math.h>
 #include <rex/stream.h>
 #include <rex/system/function_dispatcher.h>
@@ -172,6 +176,9 @@ void NoteHostStoreCards(u32 guest_address, u32 length) noexcept {
 #endif
 
 bool Memory::Initialize() {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: start");
+#endif
   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
 
   // Create main page file-backed mapping. This is all reserved but
@@ -180,13 +187,22 @@ bool Memory::Initialize() {
   const size_t mapping_size =
       rex::round_up(static_cast<size_t>(0x120000000ull) + system_allocation_granularity_,
                     static_cast<size_t>(system_allocation_granularity_));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("Memory::Initialize: reserving guest window 0x%zx", mapping_size);
+#endif
   mapping_ = rex::memory::CreateFileMappingHandle(file_name_, mapping_size,
                                                   rex::memory::PageAccess::kReadWrite, false);
   if (mapping_ == rex::memory::kFileMappingHandleInvalid) {
     REXSYS_ERROR("Unable to reserve the 4gb guest address space.");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Memory::Initialize: guest window reservation failed");
+#endif
     assert_always();
     return false;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: guest window reserved");
+#endif
 
 #if REX_PLATFORM_MAC
   // On macOS, reserve a contiguous host range first, then carve guest views
@@ -203,11 +219,22 @@ bool Memory::Initialize() {
   // views inside it, like macOS but without mmap. Trying 1<<32, 1<<33... as Linux
   // does would always fail.
   mapping_base_ = static_cast<uint8_t*>(rex::memory::GetFileMappingBase(mapping_));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("Memory::Initialize: mapping base 0x%llx",
+                    (unsigned long long)reinterpret_cast<uintptr_t>(mapping_base_));
+  RexSwitchBootLog("Memory::Initialize: MapViews start");
+#endif
   if (!mapping_base_ || MapViews(mapping_base_)) {
     REXSYS_ERROR("Unable to map the guest views into the Switch guest window.");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Memory::Initialize: MapViews failed");
+#endif
     assert_always();
     return false;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: MapViews done");
+#endif
   g_hot_read_memory = this;
   g_rex_hot_read_hook = UnwatchHotReadPage;
 #else
@@ -228,12 +255,20 @@ bool Memory::Initialize() {
   }
 #endif
   virtual_membase_ = mapping_base_;
+#if REX_PLATFORM_SWITCH
+  // Physical bytes live once, at the canonical A window inside the folded arena.
+  physical_membase_ = mapping_base_ + rex::memory::kGuestPhysicalHostOffset;
+#else
   physical_membase_ = mapping_base_ + 0x100000000ull;
+#endif
 
   if (REXCVAR_GET(log_diagnostics)) REXSYS_INFO("Guest memory arena mapped: virtual base 0x{:016X}, physical base 0x{:016X}",
               reinterpret_cast<uintptr_t>(virtual_membase_),
               reinterpret_cast<uintptr_t>(physical_membase_));
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: heap tables start");
+#endif
   // Prepare virtual heaps.
   heaps_.v00000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestVirtual, 0x00000000,
                               0x40000000, 4096);
@@ -253,23 +288,56 @@ bool Memory::Initialize() {
                               0x20000000, 16 * 1024 * 1024, &heaps_.physical);
   heaps_.vE0000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestPhysical, 0xE0000000,
                               0x1FD00000, 4096, &heaps_.physical);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: heap tables done");
+  RexSwitchBootLog("Memory::Initialize: store cards commit start");
+#endif
 
   // Protect the first and last 64kb of memory.
   // tw2de (2026-10-19): the first MB holds the store cards (xmemory.h: g_store_cards), which every guest store
   // outside the stack writes: readable and writable whatever protect_zero says (a guest access there would have faulted
   // before, so the game makes none).
-  heaps_.v00000000.AllocFixed(0x00000000, 0x100000, 0x10000,
-                              memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
-                              memory::kMemoryProtectRead | memory::kMemoryProtectWrite);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf(
+      "Memory::Initialize: store cards commit call addr=0x%016llX size=0x%X",
+      static_cast<unsigned long long>(
+          reinterpret_cast<uintptr_t>(heaps_.v00000000.TranslateRelative(0))),
+      0x100000u);
+#endif
+  const bool store_cards_committed = heaps_.v00000000.AllocFixed(
+      0x00000000, 0x100000, 0x10000,
+      memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
+      memory::kMemoryProtectRead | memory::kMemoryProtectWrite);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf(
+      "Memory::Initialize: store cards commit result=%d addr=0x%016llX size=0x%X",
+      store_cards_committed ? 1 : 0,
+      static_cast<unsigned long long>(
+          reinterpret_cast<uintptr_t>(heaps_.v00000000.TranslateRelative(0))),
+      0x100000u);
+#else
+  (void)store_cards_committed;
+#endif
   g_store_cards = virtual_membase_;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: store cards commit done");
+  RexSwitchBootLog("Memory::Initialize: physical guard reserve start");
+#endif
   heaps_.physical.AllocFixed(0x1FFF0000, 0x10000, 0x10000, memory::kMemoryAllocationReserve,
                              memory::kMemoryProtectNoAccess);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: physical guard reserve done");
+  RexSwitchBootLog("Memory::Initialize: GPU writeback commit start");
+#endif
 
   // GPU writeback.
   // 0xC... is physical, 0x7F... is virtual. We may need to overlay these.
   heaps_.vC0000000.AllocFixed(0xC0000000, 0x01000000, 32,
                               memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
                               memory::kMemoryProtectRead | memory::kMemoryProtectWrite);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: GPU writeback commit done");
+#endif
 
   // Pre-commit the physical memory range so the GPU can access it
   // without page faults. Reference: xenia-canary 5f5be0668.
@@ -291,20 +359,34 @@ bool Memory::Initialize() {
 #endif
 
   // Install MMIO handler for physical address translation and MMIO ranges
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: MMIO handler start");
+#endif
   mmio_handler_ = runtime::MMIOHandler::Install(
       virtual_membase_, physical_membase_, physical_membase_ + 0x1FFFFFFF, HostToGuestVirtualThunk,
       this, AccessViolationCallbackThunk, this);
   if (!mmio_handler_) {
     REXSYS_ERROR("Unable to install MMIO handlers");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("Memory::Initialize: MMIO handler failed");
+#endif
     assert_always();
     return false;
   }
   REXSYS_DEBUG("Installed MMIO handler for physical address translation");
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: MMIO handler done");
+  RexSwitchBootLog("Memory::Initialize: physical reserve 0xA0000000 start");
+#endif
 
   // ?
   uint32_t unk_phys_alloc;
   heaps_.vA0000000.Alloc(0x340000, 64 * 1024, memory::kMemoryAllocationReserve,
                          memory::kMemoryProtectNoAccess, true, &unk_phys_alloc);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: physical reserve 0xA0000000 done");
+  RexSwitchBootLog("Memory::Initialize: XEX range commit start");
+#endif
 
   // Allocate region at start of XEX range. Title 544307D5 explicitly
   // accesses 0x8000001C and expects a specific constant value.
@@ -313,9 +395,17 @@ bool Memory::Initialize() {
   heaps_.v80000000.Alloc(0x40000, 4 * 1024, memory::kMemoryAllocationCommit,
                          memory::kMemoryProtectRead | memory::kMemoryProtectWrite, false,
                          &unknown_xex_range);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: XEX range commit done");
+  RexSwitchBootLog("Memory::Initialize: guest write 0x8000001C start");
+#endif
 
   uint32_t value_to_write = rex::byte_swap(uint32_t(0x2a6e3f38));
   std::memcpy(TranslateVirtual(0x80000000 + 0x1C), &value_to_write, sizeof(uint32_t));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("Memory::Initialize: guest write 0x8000001C done");
+  RexSwitchBootLog("Memory::Initialize: done");
+#endif
 
   return true;
 }
@@ -615,7 +705,8 @@ namespace {
  */
 bool ReadGuest32(uint8_t* virtual_membase, uint32_t address, uint32_t* out) {
   const auto* p = static_cast<const uint8_t*>(
-      RexGmShadowFor(reinterpret_cast<uint64_t>(virtual_membase + address)));
+      RexGmShadowFor(reinterpret_cast<uint64_t>(
+          virtual_membase + rex::memory::GuestFoldOffset(address))));
   if (!p) {
     return false;
   }
@@ -1186,7 +1277,7 @@ bool BaseHeap::SyncHostPageAccess(uint32_t start_page_number, uint32_t end_page_
   // Protect call. A bulk commit spans thousands of host pages and almost always
   // wants a single uniform access for all of them, so protecting page by page
   // would cost thousands of syscalls where one suffices.
-  uint8_t* const heap_host_base = membase_ + heap_base_;
+  uint8_t* const heap_host_base = HostHeapBase();
   uint32_t run_first_page = host_page_first;
   rex::memory::PageAccess run_access = get_host_page_access(host_page_first);
   const auto flush_run = [&](uint32_t run_last_page) {
@@ -1405,7 +1496,7 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
     const uint32_t host_page =
         uint32_t(((uint64_t(i) << page_size_shift_) + host_address_offset_) / host_page_size);
     if (host_page != writable_host_page) {
-      uint8_t* host_page_pointer = membase_ + heap_base_ + size_t(host_page) * host_page_size;
+      uint8_t* host_page_pointer = HostHeapBase() + size_t(host_page) * host_page_size;
       if (!rex::memory::AllocFixed(host_page_pointer, host_page_size,
                                    memory::AllocationType::kCommit,
                                    memory::PageAccess::kReadWrite)) {
@@ -2298,7 +2389,7 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
   rex::memory::PageAccess protect_access = enable_data_providers
                                                ? rex::memory::PageAccess::kNoAccess
                                                : rex::memory::PageAccess::kReadOnly;
-  uint8_t* protect_base = membase_ + heap_base_;
+  uint8_t* protect_base = HostHeapBase();
   uint32_t protect_system_page_first = UINT32_MAX;
   auto global_lock = global_critical_region_.Acquire();
   for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
@@ -2483,7 +2574,7 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<rex::thread::GlobalCritical
 
   // Unprotect ranges that need unprotection.
   if (unprotect) {
-    uint8_t* protect_base = membase_ + heap_base_;
+    uint8_t* protect_base = HostHeapBase();
     uint32_t unprotect_system_page_first = UINT32_MAX;
     for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
       // Check if need to allow writing to this page.

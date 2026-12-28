@@ -47,12 +47,14 @@ REXCVAR_DEFINE_INT32(tw2de_display_phase_us, 0, "Game/Enhancements",
                      "(microseconds)")
     .range(0, 16000);
 
-#if REX_PLATFORM_SWITCH
+#if REX_PLATFORM_SWITCH && !defined(__SWITCH2__)
 // tw2de (2026-10-20): libnx's default window (default_window.o: __nx_win_init, __nx_win_exit, nwindowGetDefault)
 // done here, the same calls in the same order (from its disassembly), so its display gives the refresh thread below
 // its vsync event. A second viOpenDefaultDisplay in the process failed on the console (package 36i's logs: "cannot
 // open the display"), the display being libnx's already. Defining all three keeps default_window.o out of the link;
 // libnx's init.o calls the two through its weak references as before.
+// Switch 2 / libounce always pulls default_window.o (native_window.o needs _nwindowApplyModeDimensions), so this
+// override stays Switch 1 only. libounce owns the default window.
 namespace {
 ViDisplay g_win_display;
 ViLayer g_win_layer;
@@ -95,6 +97,10 @@ void __nx_win_exit(void) {
   viExit();
 }
 }  // extern "C"
+#elif REX_PLATFORM_SWITCH
+namespace {
+std::atomic<bool> g_win_ready{false};
+}  // namespace
 #endif
 
 namespace tw2de::display_sync {
@@ -270,8 +276,13 @@ void Run() {
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kVsyncThreadPriority);
   const bool core_ok = RexSwitchPinCurrentThreadToCore(kVsyncThreadCore);
   // 2026-10-20: the default window's display (opened by __nx_win_init above); a display of its own only without it.
+  // Switch 2 leaves the default window to libounce, so this thread opens the display itself.
   ViDisplay own{};
+#if defined(__SWITCH2__)
+  ViDisplay *display = nullptr;
+#else
   ViDisplay *display = g_win_ready.load(std::memory_order_acquire) ? &g_win_display : nullptr;
+#endif
   Event vsync{};
   if (!display) {
     const Result rc = viOpenDefaultDisplay(&own);

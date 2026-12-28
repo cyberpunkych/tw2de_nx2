@@ -6,6 +6,7 @@
 
 #include <atomic>
 
+#include <rex/system/guest_fold.h>
 #include <rex/system/kernel_state.h>
 #include <rex/types.h>
 
@@ -47,7 +48,11 @@ inline T *GuestPtr(u32 guest_address) {
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && defined(__aarch64__))
   return REX_KERNEL_MEMORY()->TranslateVirtual<T *>(guest_address);  // heaps with host offsets there
 #else
+#if REX_PLATFORM_SWITCH
+  return reinterpret_cast<T *>(detail::GuestVirtualBase() + rex::memory::GuestFoldOffset(guest_address));
+#else
   return reinterpret_cast<T *>(detail::GuestVirtualBase() + guest_address);  // TranslateVirtual's sum (no offsets)
+#endif
 #endif
 }
 

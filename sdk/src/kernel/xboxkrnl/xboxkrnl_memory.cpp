@@ -24,6 +24,9 @@
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#endif
 
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-11-17): sdk/src/system/xobject.cpp
 
@@ -583,6 +586,20 @@ u32 MmGetPhysicalAddress_entry(u32 base_address) {
   if (physical_address == UINT32_MAX) {
     physical_address = 0;
   }
+#if defined(__SWITCH__)
+  if (base_address >= 0x40000000u && base_address < 0x7F000000u) {
+    static uint32_t virtual_phys_logs = 0;
+    if (virtual_phys_logs < 8
+#if defined(__SWITCH2__)
+        && RexSwitch2DiagnosticsEnabled()
+#endif
+    ) {
+      ++virtual_phys_logs;
+      RexSwitchBootLogf("MmGetPhysicalAddress %u va=%08X -> %08X", virtual_phys_logs, base_address,
+                        physical_address);
+    }
+  }
+#endif
   REXKRNL_IMPORT_RESULT("MmGetPhysicalAddress", "addr={:#x} -> {:#x}", (uint32_t)base_address,
                         physical_address);
   return physical_address;

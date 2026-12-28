@@ -5,6 +5,7 @@
 // the work array (sub_8234FE48 resize, sub_82881D50 copy) and run the same way. A crash came from a job whose first word
 // was not a vtable (0x3, floats after it). With tw2de_diag_jobs each call logs (once per worker and list) which list
 // it works on, and checks both arrays at entry: an entry whose vtable is not in the image is logged with the arrays.
+#include <rex/system/guest_fold.h>
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
@@ -30,7 +31,7 @@ REX_EXTERN(__imp__sub_8234FE48);
 
 namespace {
 uint32_t Be32(const uint8_t *base, uint32_t va) {
-  return va ? __builtin_bswap32(*reinterpret_cast<const uint32_t *>(base + va)) : 0;
+  return va ? __builtin_bswap32(*reinterpret_cast<const uint32_t *>(rex::memory::GuestHookPtr(base, va))) : 0;
 }
 bool InImage(uint32_t va) { return va >= 0x82000000u && va < 0x84000000u; }
 

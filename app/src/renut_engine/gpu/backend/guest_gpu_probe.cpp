@@ -438,6 +438,11 @@ void Cleanup() {
 #endif
 
 void GuestGpuProbeFrameLocked() {
+#if defined(__SWITCH__)
+  // Switch 2 ends the process on process-memory and code-memory syscalls.
+  // Guest aliases are translated in software, so this probe stays off.
+  return;
+#endif
 #if defined(__SWITCH__) && defined(PLUME_DEKO3D)
   static const int mode = REXCVAR_GET(tw2de_diag_gpu_guest_probe);
   if (mode <= 0)

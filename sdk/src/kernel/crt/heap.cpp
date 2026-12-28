@@ -57,7 +57,11 @@ constexpr uint32_t HEAP_ZERO_MEMORY = 0x00000008;
 namespace rex::kernel::crt {
 
 void* ReXHeap::GuestToHost(uint32_t guest_addr) const {
+#if defined(__SWITCH__)
+  return membase_ + rex::memory::GuestFoldOffset(guest_addr);
+#else
   return membase_ + guest_addr;
+#endif
 }
 
 uint32_t ReXHeap::HostToGuest(void* host_ptr) const {

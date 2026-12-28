@@ -30,6 +30,7 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
+#include <rex/system/switch2_copy_trace.h>
 
 #include <algorithm>
 #include <atomic>
@@ -50,6 +51,20 @@ void LogOnce() {
 }
 }  // namespace
 
+#if defined(__SWITCH2__)
+namespace {
+struct CopyTrace {
+  uint8_t *base;
+  uint32_t dst, src, size, caller;
+  const char *native_op, *original_op;
+  bool native = false;
+  ~CopyTrace() {
+    rex::switch2trace::Record(native ? native_op : original_op, base, dst, src, size, caller);
+  }
+};
+}  // namespace
+#endif
+
 #define TW2DE_NATIVE_CRT(addr, call)                                     \
   REX_EXTERN(__imp__sub_##addr);                                          \
   extern "C" REX_FUNC(sub_##addr) {                                       \
@@ -60,18 +75,35 @@ void LogOnce() {
     __imp__sub_##addr(ctx, base);                                         \
   }
 
+#if defined(__SWITCH2__)
+#define TW2DE_NATIVE_COPY(addr, call, name)                              \
+  REX_EXTERN(__imp__sub_##addr);                                          \
+  extern "C" REX_FUNC(sub_##addr) {                                       \
+    CopyTrace trace{base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr), \
+                    "native " name, "original " name};                  \
+    if (REXCVAR_GET(tw2de_native_crt) && tw2de::native_crt::call(ctx, base)) { \
+      trace.native = true;                                                \
+      LogOnce();                                                          \
+      return;                                                             \
+    }                                                                     \
+    __imp__sub_##addr(ctx, base);                                         \
+  }
+#else
+#define TW2DE_NATIVE_COPY(addr, call, name) TW2DE_NATIVE_CRT(addr, call)
+#endif
+
 // TW2 (2026-11-12): the patched image's (TU1) CRT functions: LR's, found by their instructions (data and branch
 // fields masked), each once in the image and the same to the end of the function: memcpy 8286C9A0 (LR 82D21E80),
 // memcpy 8286CE28 (LR 82D22308), the page-type copy 82881CA0 (LR's two, 82D3DC88 / 82D3DD38, are this same code),
 // memmove 82869520, memset 8286CED0, strncpy 8286D5E8, strchr 8286F490, strstr 8286F410. LR's large-copy dispatcher
 // 82D3DDE8 has no counterpart: TW2's function at its place (82881D50) is another copy (VMX, prefetch) and stays the
 // game's own.
-TW2DE_NATIVE_CRT(8286C9A0, CallMemcpy)
-TW2DE_NATIVE_CRT(8286CE28, CallMemcpy)
-TW2DE_NATIVE_CRT(82881CA0, CallMemcpy)
-TW2DE_NATIVE_CRT(82869520, CallMemmove)
-TW2DE_NATIVE_CRT(8286CED0, CallMemset)
-TW2DE_NATIVE_CRT(8286D5E8, CallStrncpy)
+TW2DE_NATIVE_COPY(8286C9A0, CallMemcpy, "memcpy")
+TW2DE_NATIVE_COPY(8286CE28, CallMemcpy, "memcpy")
+TW2DE_NATIVE_COPY(82881CA0, CallMemcpy, "memcpy")
+TW2DE_NATIVE_COPY(82869520, CallMemmove, "memmove")
+TW2DE_NATIVE_COPY(8286CED0, CallMemset, "memset")
+TW2DE_NATIVE_COPY(8286D5E8, CallStrncpy, "strncpy")
 TW2DE_NATIVE_CRT(8286F490, CallStrchr)
 TW2DE_NATIVE_CRT(8286F410, CallStrstr)
 
@@ -106,28 +138,28 @@ void VmxPrepare(uint8_t *base, VmxCheck &c, uint32_t dst, uint32_t n, const uint
     std::memset(c.want.data(), fill, n);
   c.lo = std::min<uint32_t>(32, dst & 0xFFFu);
   c.hi = std::min<uint32_t>(32, (0x1000u - ((dst + n) & 0xFFFu)) & 0xFFFu);
-  c.before.assign(base + dst - c.lo, base + dst);
-  c.after.assign(base + dst + n, base + dst + n + c.hi);
+  c.before.assign(tw2de::native_crt::P(base, dst - c.lo), tw2de::native_crt::P(base, dst));
+  c.after.assign(tw2de::native_crt::P(base, dst + n), tw2de::native_crt::P(base, dst + n) + c.hi);
 }
 void VmxVerify(uint8_t *base, const VmxCheck &c, const char *what, uint32_t src, uint32_t lr) {
-  const bool body = std::memcmp(base + c.dst, c.want.data(), c.n) != 0;
+  const bool body = std::memcmp(tw2de::native_crt::P(base, c.dst), c.want.data(), c.n) != 0;
   // A clobber: a byte on either side, in the 16-byte block of the destination's first or last byte (where a whole
   // vector store would land), changed. Bytes further out that changed are other threads' (counted apart, not logged).
   uint32_t near = 0, far = 0;
   for (uint32_t i = 0; i < c.lo; ++i) {
     const uint32_t va = c.dst - c.lo + i;
-    if (base[va] != c.before[i])
+    if (*tw2de::native_crt::P(base, va) != c.before[i])
       ((va & ~15u) == (c.dst & ~15u) ? near : far)++;
   }
   for (uint32_t i = 0; i < c.hi; ++i) {
     const uint32_t va = c.dst + c.n + i;
-    if (base[va] != c.after[i])
+    if (*tw2de::native_crt::P(base, va) != c.after[i])
       ((va & ~15u) == ((c.dst + c.n - 1) & ~15u) ? near : far)++;
   }
   static std::atomic<int> logged{0};
   if ((body || near) && logged.fetch_add(1) < 32) {
     uint32_t first = 0;
-    while (body && first < c.n && base[c.dst + first] == c.want[first])
+    while (body && first < c.n && *tw2de::native_crt::P(base, c.dst + first) == c.want[first])
       ++first;
     REXLOG_WARN("[crt] the game's VMX {} differs: dst {:08X} src {:08X} n {} (lr {:08X}): body {} (first byte {}), "
                 "{} bytes beside it in its 16-byte blocks changed ({} further out)",
@@ -146,13 +178,19 @@ extern "C" REX_FUNC(sub_82881D50) {
     const uint8_t *b; uint32_t lr, d, s, n;
     ~After() { Tw2deCheckJobCopy(b, lr, d, s, n); }
   } after{base, copy_lr, d, s, n};
+#if defined(__SWITCH2__)
+  CopyTrace trace{base, d, s, n, copy_lr, "native vmx memcpy", "original vmx memcpy"};
+#endif
   if (REXCVAR_GET(tw2de_native_vmx_copy) && tw2de::native_crt::CallMemcpy(ctx, base)) {
+#if defined(__SWITCH2__)
+    trace.native = true;
+#endif
     LogOnce();
     return;
   }
   if (REXCVAR_GET(tw2de_diag_vmx_copy) && n && n < (1u << 20) && !tw2de::native_crt::Overlap(d, n + 64, s - 32, n + 64)) {
     VmxCheck c;
-    VmxPrepare(base, c, d, n, base + s, 0);
+    VmxPrepare(base, c, d, n, tw2de::native_crt::P(base, s), 0);
     const uint32_t lr = uint32_t(ctx.lr);
     __imp__sub_82881D50(ctx, base);
     VmxVerify(base, c, "memcpy", s, lr);
@@ -164,7 +202,13 @@ extern "C" REX_FUNC(sub_82881D50) {
 REX_EXTERN(__imp__sub_82881A00);
 extern "C" REX_FUNC(sub_82881A00) {
   const uint32_t d = ctx.r3.u32, v = ctx.r4.u32, n = ctx.r5.u32;
+#if defined(__SWITCH2__)
+  CopyTrace trace{base, d, v, n, uint32_t(ctx.lr), "native vmx memset", "original vmx memset"};
+#endif
   if (REXCVAR_GET(tw2de_native_vmx_copy) && tw2de::native_crt::CallMemset(ctx, base)) {
+#if defined(__SWITCH2__)
+    trace.native = true;
+#endif
     LogOnce();
     return;
   }

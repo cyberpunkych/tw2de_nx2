@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include <plume_render_interface.h>
@@ -63,6 +64,7 @@
 #include "renut_engine/gpu/render/graphics_options.h"  // tw2de (2026-11-07): Output1080p
 #include "renut_engine/gpu/render/dynamic_resolution.h"  // tw2de (2026-11-07)
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/switch2_capture.h"
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/tw2de_renut_tuning.h"
@@ -79,6 +81,17 @@ std::atomic<uint64_t> g_tw2de_draws{0}, g_tw2de_draws_dropped{0};
 #include "renut_engine/gpu/render/early_upscale.h"  // tw2de (2026-11-10)
 #include "renut_engine/frame_interval.h"  // tw2de (2026-11-08): MoviePlaying
 #include <rex/cvar.h>
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+// Colour resolve destinations, keyed by the destination texture. Scan-out of the
+// front buffer samples the surface that was resolved into it, so a black resolve
+// destination does not hide a picture that is still on the render target.
+struct SwitchResolvedFrom {
+  u32 surface_va = 0;
+  uint64_t generation = 0;
+};
+std::unordered_map<u32, SwitchResolvedFrom> g_switch_resolved_from;
+#endif
 
 // tw2de (2026-10-17, a diagnostic for the deko3d renderer's missing river water): draws that read memexport results
 // as vertices take them through the CPU path (wait for the export, read it back) instead of stream_convert_cs.
@@ -238,6 +251,11 @@ REXCVAR_DEFINE_BOOL(tw2de_colour_handover_frame_start, true, "Game/Enhancements"
                     "the front buffer's texture when the next frame's scene starts in it (its first draw after the "
                     "present, into two or more colour targets with depth written: the G-buffer pass, which draws the "
                     "whole picture anew). False: the front buffer's resolve is drawn then, as without the hand-over")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(tw2de_diag_gbuffer, 0, "Game/Diagnostics",
+                     "Ghosting diagnostic: bit 1 clears both G-buffer colour targets at the start of the scene; "
+                     "bit 2 forces opaque blending for G-buffer draws that write depth")
+    .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_diag_colour_handover_poison, false, "Game/Diagnostics",
                     "tw2de_colour_handover, a test: the image a target gets in place of the one a resolve destination "
@@ -777,16 +795,28 @@ void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &vie
   uint32_t count = std::clamp(color_count, 1u, uint32_t(d3d::kMaxRenderTargets));
   if (g_bound.viewport_set)
     count = std::max(count, g_bound.viewport_count);
+  // Game shaders and the screen-space map put clip Y=+1 at the top, which is
+  // what deko3d's viewport does. OunceVK's positive height puts clip Y=+1 at
+  // the bottom, so menu quads land opposite their scissors and a later quad
+  // covers the frame as triangles. A negative height maps clip Y=+1 to the
+  // top of the same rectangle. Present and the FragCoord copies keep the
+  // positive viewport.
+  plume::RenderViewport host = viewport;
+#if defined(PLUME_SWITCH_OUNCEVK)
+  if (host.height > 0.0f) {
+    host.y += host.height;
+    host.height = -host.height;
+  }
+#endif
   const plume::RenderViewport &v = g_bound.viewport;
   const plume::RenderRect &r = g_bound.scissor;
   const bool more = count > g_bound.viewport_count;
-  if (!g_bound.viewport_set || more || v.x != viewport.x || v.y != viewport.y ||
-      v.width != viewport.width || v.height != viewport.height ||
-      v.minDepth != viewport.minDepth || v.maxDepth != viewport.maxDepth) {
-    const plume::RenderViewport viewports[d3d::kMaxRenderTargets] = {viewport, viewport, viewport,
-                                                                     viewport};
+  if (!g_bound.viewport_set || more || v.x != host.x || v.y != host.y ||
+      v.width != host.width || v.height != host.height ||
+      v.minDepth != host.minDepth || v.maxDepth != host.maxDepth) {
+    const plume::RenderViewport viewports[d3d::kMaxRenderTargets] = {host, host, host, host};
     cmd->setViewports(viewports, count);
-    g_bound.viewport = viewport;
+    g_bound.viewport = host;
   }
   if (!g_bound.viewport_set || more || r.left != scissor.left || r.top != scissor.top ||
       r.right != scissor.right || r.bottom != scissor.bottom) {
@@ -1712,6 +1742,8 @@ struct Targets {
 
 // tw2de (2026-10-31): the EDRAM colour targets share (defined with the clears below).
 void EdramCarryLocked(const Targets &t);
+void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
+                  float depth, u32 stencil);
 // TW2 (2026-11-12): the half-size depth its shader 7BF017D4962F5915 writes as colour into a depth target's EDRAM.
 void HalfDepthNoteLocked(const ShaderRecord *ps, const Targets &t, const PipelineKey &key);
 bool HalfDepthSkipLocked(const Targets &t);  // TW2 (2026-11-13, tw2de_half_depth_skip_copy)
@@ -3173,6 +3205,26 @@ void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc
     }
     sc.texture_indices[dim][r] = index;
     sc.sampler_indices[r] = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
+#if defined(__SWITCH2__)
+    if (RexSwitch2DiagnosticsEnabled()) {
+      // Record a bounded sample of the texture words used by fonts, skinning and flagged textures.
+      u32 width = 0, height = 0, depth = 0;
+      fetch.Size(width, height, depth);
+      const bool font = width == 1024 && height == 1024 && fetch.Format() == GpuTextureFormat::Fmt8;
+      const bool bones = r == 16 && width == 768 && height == 256;
+      const bool flagged = (index & 0x03FF0000u) != 0;
+      static u32 font_logs = 0, bone_logs = 0, flagged_logs = 0;
+      u32 *count = font ? &font_logs : bones ? &bone_logs : flagged ? &flagged_logs : nullptr;
+      const u32 limit = (font || bones) ? 4u : 16u;
+      if (count && *count < limit) {
+        ++*count;
+        RGPU_INFO("[renut] texture word {} fetch={} va={:08X} {}x{} fmt={} dim={} word={:08X} slot={} exp={} drs={} sampler={}",
+                  font ? "font" : bones ? "bones" : "flagged", r, texture_va, width, height,
+                  u32(fetch.Format()), dim, index, index & 0xFFFFu, fetch.ExpAdjust(),
+                  (index >> kDrsCodeShift) & kDrsCodeMax, sc.sampler_indices[r]);
+      }
+    }
+#endif
     if (memo) {
       m.va = texture_va;
       std::memcpy(m.device, fetch.dword, sizeof(m.device));
@@ -4221,6 +4273,15 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.blend_control[3] = cp.BlendControl3;
   key.color_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFFFF;
   key.depth_control = t.depth ? u32(cp.DepthControl) : 0;
+#if defined(__SWITCH2__)
+  {
+    static const int32_t diag = REXCVAR_GET(tw2de_diag_gbuffer);
+    if ((diag & 2) && t.color_count == 2 && t.depth && (key.depth_control & 6u) == 6u) {
+      key.blend_control[0] = 0x00010001u;
+      key.blend_control[1] = 0x00010001u;
+    }
+  }
+#endif
   key.stencil_ref_mask = t.depth ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = t.depth ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   key.mode_control = u32(cp.ModeControl) & 0x7;
@@ -6065,7 +6126,12 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
       }
     }
     // The copies done before the kernels write the windows (Full: the copy engine waited too).
+#if defined(__SWITCH2__)
+    // Vulkan only orders the destination stages named here; the following shaders write these windows.
+    cmd->barriers(plume::RenderBarrierStage::ALL, plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+#else
     cmd->barriers(plume::RenderBarrierStage::COPY, plume::RenderBufferBarrier(buffer, plume::RenderBufferAccess::WRITE));
+#endif
     g_bound.framebuffer = nullptr;  // the copies end any render pass
   }
   return true;
@@ -6123,7 +6189,8 @@ bool CpuReadProtect(u32 page, bool unmap) {
   const u32 n = CpuReadViews(page, va);
   bool ok = true;
   for (u32 i = 0; i < n; ++i)
-    ok &= RexGmProtect(detail::GuestVirtualBase() + va[i], 0x1000, unmap ? REX_GM_NONE : REX_GM_WRITE, nullptr);
+    ok &= RexGmProtect(detail::GuestVirtualBase() + rex::memory::GuestFoldOffset(va[i]), 0x1000,
+                       unmap ? REX_GM_NONE : REX_GM_WRITE, nullptr);
   return ok;
 #else
   (void)page;
@@ -6140,7 +6207,8 @@ bool CpuReadRemapped(u32 page) {
   for (u32 i = 0; i < n; ++i) {
     size_t len = 0x1000;
     RexGmAccess access = REX_GM_NONE;
-    if (RexGmQueryProtect(detail::GuestVirtualBase() + va[i], &len, &access) && access == REX_GM_WRITE)
+    if (RexGmQueryProtect(detail::GuestVirtualBase() + rex::memory::GuestFoldOffset(va[i]), &len, &access) &&
+        access == REX_GM_WRITE)
       return true;
   }
 #else
@@ -7425,6 +7493,7 @@ struct FrameDump {
   // tw2de (2026-10-31, tw2de_frame_dump_probe): the last draw's first colour target, read back at the next draw.
   HostSurface *probe_target = nullptr;
   int probe_draw = -1;
+  bool probe_gbuffer = false;
 };
 FrameDump g_dump;
 
@@ -7502,6 +7571,7 @@ bool FrameDumpOn() {
 // read back now (its commands are all recorded), appended to the frame's probe.bin: a text line (the draw, the target,
 // its host format and size, the rectangle in host pixels, the row bytes) and the rows.
 void FrameDumpProbeLocked() {
+  // An explicitly configured probe enables its own readback.
   HostSurface *t = g_dump.probe_target;
   const int draw = g_dump.probe_draw;
   g_dump.probe_target = nullptr;
@@ -7509,9 +7579,31 @@ void FrameDumpProbeLocked() {
     return;
   static const std::string spec = REXCVAR_GET(tw2de_frame_dump_probe);
   unsigned gx = 0, gy = 0, gw = 0, gh = 0;
-  if (std::sscanf(spec.c_str(), "%u,%u,%u,%u", &gx, &gy, &gw, &gh) != 4 || !gw || !gh)
+  const bool gbuffer_snapshots = spec == "gbuffer";
+  if (gbuffer_snapshots) {
+    static uint32_t dump_number = 0;
+    static unsigned count = 0;
+    if (dump_number != g_dump.dumps) {
+      dump_number = g_dump.dumps;
+      count = 0;
+    }
+    if (!g_dump.probe_gbuffer)
+      return;
+    ++count;
+    switch (count) {
+      case 1: case 2: case 5: case 10: case 20: case 50: case 100: case 200: case 400:
+        break;
+      default:
+        return;
+    }
+    gw = t->width;
+    gh = t->height;
+  } else if (std::sscanf(spec.c_str(), "%u,%u,%u,%u", &gx, &gy, &gw, &gh) != 4 || !gw || !gh) {
     return;
-  const std::string file = (std::filesystem::path(g_dump.dir) / "probe.bin").string();
+  }
+  const std::string file = (std::filesystem::path(g_dump.dir) /
+                            (gbuffer_snapshots ? fmt::format("gbuffer_d{:04}.bin", draw) : std::string("probe.bin")))
+                               .string();
   if (t->samples != plume::RenderSampleCount::COUNT_1) {
     if (FILE *f = std::fopen(file.c_str(), "ab")) {
       const std::string line = fmt::format("draw {} target {:08X} multisampled: not read\n", draw, t->guest_va);
@@ -7543,8 +7635,11 @@ void FrameDumpProbeLocked() {
   detail::SubmitAndWaitLocked(s);
   if (const auto *data = static_cast<const uint8_t *>(readback->map())) {
     if (FILE *f = std::fopen(file.c_str(), "ab")) {
-      const std::string line = fmt::format("draw {} target {:08X} format {} size {}x{} box {} {} {} {} row {}\n", draw,
-                                           t->guest_va, u32(t->format), tw, th, x, y, w, h, row_bytes);
+      const std::string line = gbuffer_snapshots
+          ? fmt::format("RNTEX1 format {} width {} height {} row {} unit {} draw {}\n",
+                        u32(t->format), w, h, row_bytes, unit, draw)
+          : fmt::format("draw {} target {:08X} format {} size {}x{} box {} {} {} {} row {}\n", draw,
+                        t->guest_va, u32(t->format), tw, th, x, y, w, h, row_bytes);
       std::fwrite(line.data(), 1, line.size(), f);
       std::fwrite(data, 1, size_t(row_bytes) * h, f);
       std::fclose(f);
@@ -7581,6 +7676,852 @@ void FrameDumpFlushLocked() {
   // The readbacks submitted the list: everything is bound again.
   g_bound = {};
 }
+
+#if defined(__SWITCH2__)
+// Automatic, bounded captures of text, character skinning, memory exports and terrain.
+struct Switch2TextureCapture {
+  struct Pending {
+    u32 va;
+    TextureFetch fetch;
+    const char *kind;
+    int index;
+    std::vector<u8> at_draw;
+  };
+  std::vector<Pending> pending;
+  // font, bones, exported textures, 512 KB UI textures, terrain textures
+  u32 counts[5] = {};
+  u32 menu_exports = 0;
+  std::chrono::steady_clock::time_point first[5];
+  std::chrono::steady_clock::time_point font_seen{};
+  bool font_waiting = false;
+  std::unordered_set<u32> extra;
+  std::unordered_set<u32> map_seen;
+  std::unordered_set<u32> font_traced;
+  std::unordered_set<u32> terrain_textures;
+  std::unordered_set<uint64_t> shaders;
+  u32 tess_count = 0, tess_menu = 0, scene_count = 0, skin_count = 0;
+  std::unordered_set<uint64_t> geometry_seen;
+  std::chrono::steady_clock::time_point geometry_last{};
+  u32 export_logs = 0, copy_logs = 0, copy_dumps = 0;
+  std::unordered_set<uint64_t> export_seen;
+  struct CopyRange {
+    u32 src, dst, size;
+    uint64_t frame;
+  };
+  std::vector<CopyRange> copies;
+  std::string dir;
+};
+Switch2TextureCapture g_switch2_capture;
+
+const std::string &Switch2CaptureDir() {
+  auto &c = g_switch2_capture;
+  if (c.dir.empty()) {
+    c.dir = tw2de::renut_gpu::NextToExecutable("switch2_texture_capture").string();
+    std::error_code ec;
+    std::filesystem::remove_all(c.dir, ec);
+    std::filesystem::create_directories(c.dir, ec);
+    switch2diag::S().dir = c.dir;
+    switch2diag::Note("capture version 2: font, both bone textures, memory exports, terrain");
+  }
+  return c.dir;
+}
+
+void Switch2SaveShader(const ShaderRecord *shader) {
+  auto &c = g_switch2_capture;
+  if (!shader || !shader->hash || !c.shaders.insert(shader->hash).second)
+    return;
+  auto &store = renut::nxs::ShaderStore::Get();
+  const renut::nxs::StoredShader *stored = store.IsOpen() ? store.Find(shader->hash) : nullptr;
+  std::string glsl;
+  if (!stored || !store.ReadGlsl(*stored, glsl))
+    glsl = "// not in the shader store\n";
+  const auto path = std::filesystem::path(Switch2CaptureDir()) / "shaders" /
+                    fmt::format("{}_{:016X}.glsl", shader->pixel() ? "ps" : "vs", shader->hash);
+  switch2diag::Write(path, {}, glsl.data(), glsl.size());
+}
+
+std::string Switch2Layout(const VertexDeclarationRecord *declaration) {
+  std::string layout;
+  if (declaration) {
+    for (const auto &e : declaration->elements)
+      layout += fmt::format(" guest(usage={}/{} stream={} offset={} type={:08X})", u32(e.Usage), u32(e.UsageIndex),
+                            u32(u16(e.Stream)), u32(u16(e.Offset)), u32(e.Type));
+    for (const auto &e : declaration->layout.input_elements)
+      if (e.slotIndex != kZeroStreamSlot)
+        layout += fmt::format(" host(location={} slot={} offset={} format={})", e.location, e.slotIndex,
+                              e.alignedByteOffset, u32(e.format));
+  }
+  return layout;
+}
+
+void Switch2CaptureFlushLocked() {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  auto &c = g_switch2_capture;
+  if (c.pending.empty())
+    return;
+  auto pending = std::move(c.pending);
+  c.pending.clear();
+  for (const auto &p : pending) {
+    const std::filesystem::path dir = std::filesystem::path(c.dir) / fmt::format("{}_{}", p.kind, p.index);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto at_draw = dir / fmt::format("tex_{:08X}_at_draw.bin", p.va);
+    if (!p.at_draw.empty()) {
+      switch2diag::Write(at_draw,
+                         fmt::format("RNRAW1 raw guest memory at the original draw physical {:08X} size {}",
+                                     p.fetch.BasePage() << 12, p.at_draw.size()),
+                         p.at_draw.data(), p.at_draw.size());
+    }
+    HostTexture *t = Switch2DumpSourceLocked(p.va, p.fetch);
+    if (!t || !t->texture) {
+      RGPU_WARN("[renut] texture capture {} {} va={:08X}: texture no longer available", p.kind, p.index, p.va);
+      continue;
+    }
+    const auto gpu = dir / fmt::format("tex_{:08X}.bin", p.va);
+    const auto guest = dir / fmt::format("tex_{:08X}_guest.bin", p.va);
+    std::filesystem::remove(gpu, ec);
+    std::filesystem::remove(guest, ec);
+    RGPU_INFO("[renut] texture capture {} {} va={:08X} {}x{} fmt={} tiled={} endian={} cpu={:08X} gpu_page={:05X} "
+              "slot={} uploaded={} dynamic={} lock_driven={} gpu_written={} export_adopt={} dir={}",
+              p.kind, p.index, p.va, t->width, t->height, u32(p.fetch.Format()), p.fetch.Tiled(), p.fetch.Endian(),
+              t->cpu_base, p.fetch.BasePage(), t->slot, t->uploaded, t->dynamic, t->lock_driven, t->gpu_written,
+              t->export_adopt, dir.string());
+    DumpTextureLocked(p.va, p.fetch, dir.string());
+    g_bound = {};
+    SyncBound(State());
+    RGPU_INFO("[renut] texture capture {} {} finished: gpu={} guest={}", p.kind, p.index,
+              std::filesystem::exists(gpu, ec), std::filesystem::exists(guest, ec));
+    if (!p.at_draw.empty()) {
+      u32 size = 0;
+      const u8 *later = Switch2TextureGuestLocked(*t, p.fetch, size);
+      uint64_t changed = 0;
+      const size_t n = std::min<size_t>(size, p.at_draw.size());
+      if (later)
+        for (size_t i = 0; i < n; ++i)
+          changed += later[i] != p.at_draw[i];
+      const u32 phys = (p.fetch.BasePage() << 12) & 0x1FFFFFFFu;
+      const u32 pn = std::min<u32>(u32(p.at_draw.size()), 0x20000000u - phys);
+      const u8 *physical = GuestPhysicalPtr<const u8>(phys);
+      switch2diag::Note(fmt::format(
+          "{} {} original draw: raw_bytes={} nonzero={} later_changed={} same_size={} cpu_is_physical={} "
+          "physical_nonzero={}",
+          p.kind, p.index, p.at_draw.size(), switch2diag::Nonzero(p.at_draw.data(), p.at_draw.size()), changed,
+          later && size == p.at_draw.size(), later == physical,
+          later == physical ? switch2diag::Nonzero(p.at_draw.data(), p.at_draw.size())
+                            : switch2diag::Nonzero(physical, pn)));
+    }
+    std::ifstream gpu_file(gpu, std::ios::binary), guest_file(guest, std::ios::binary);
+    if (gpu_file && guest_file && t->info.block_size == 1 && t->scale.Size(t->width) == t->width &&
+        t->scale.Size(t->height) == t->height) {
+      std::string gpu_head, guest_head;
+      std::getline(gpu_file, gpu_head);
+      std::getline(guest_file, guest_head);
+      const uint32_t bytes = t->width * t->info.host_block_bytes;
+      const uint32_t row = (bytes + 255u) & ~255u;
+      std::vector<char> a(row), b(row);
+      uint64_t different = 0, gpu_nonzero = 0, guest_nonzero = 0;
+      bool complete = true;
+      for (u32 y = 0; y < t->height; ++y) {
+        if (!gpu_file.read(a.data(), row) || !guest_file.read(b.data(), row)) {
+          complete = false;
+          break;
+        }
+        for (u32 x = 0; x < bytes; ++x) {
+          different += a[x] != b[x];
+          gpu_nonzero += a[x] != 0;
+          guest_nonzero += b[x] != 0;
+        }
+      }
+      RGPU_INFO("[renut] texture capture {} {} comparison: complete={} different_bytes={} gpu_nonzero={} guest_nonzero={}",
+                p.kind, p.index, complete, different, gpu_nonzero, guest_nonzero);
+    }
+  }
+}
+
+void Switch2QueueTexture(u32 va, const TextureFetch &fetch, HostTexture *t, int kind, u32 r, const ShaderRecord *vs,
+                         const ShaderRecord *ps, const VertexDeclarationRecord *declaration) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  auto &c = g_switch2_capture;
+  static const char *const names[] = {"font", "bones", "exported", "map", "terrain"};
+  Switch2CaptureDir();
+  const auto now = std::chrono::steady_clock::now();
+  if (c.counts[kind] == 0)
+    c.first[kind] = now;
+  const int index = int(++c.counts[kind]);
+  Switch2TextureCapture::Pending p{va, fetch, names[kind], index, {}};
+  u32 size = 0;
+  if (const u8 *data = Switch2TextureGuestLocked(*t, fetch, size)) {
+    if (size && size <= 8u * 1024u * 1024u)
+      p.at_draw.assign(data, data + size);
+  }
+  u32 w = 0, h = 0, d = 0;
+  fetch.Size(w, h, d);
+  if (size) {
+    const u32 physical = (fetch.BasePage() << 12) & 0x1FFFFFFFu;
+    if (kind == 1)
+      rex::switch2trace::Watch(rex::switch2trace::kBones, physical, 768u * 256u * 16u, va);
+    else if (kind == 2 || kind == 3)
+      rex::switch2trace::Watch(rex::switch2trace::kMap, physical, size, va);
+    else if (kind == 4)
+      rex::switch2trace::Watch(rex::switch2trace::kTerrain, physical, size, va);
+  }
+  const std::string layout = Switch2Layout(declaration);
+  RGPU_INFO("[renut] texture capture queued {} {} frame={} fetch={} va={:08X} {}x{} vs={:016X} ps={:016X}{}",
+            names[kind], index, TextureFrameLocked(), r, va, w, h, vs->hash, ps ? ps->hash : 0, layout);
+  switch2diag::Note(fmt::format(
+      "queued {} {} frame={} fetch={} va={:08X} {}x{} fmt={} tiled={} endian={} swizzle={:03X} physical={:08X} "
+      "bytes={} at_draw_nonzero={} exported_pages={} vs={:016X} ps={:016X}",
+      names[kind], index, TextureFrameLocked(), r, va, w, h, u32(fetch.Format()), fetch.Tiled(), fetch.Endian(),
+      fetch.Swizzle(), fetch.BasePage() << 12, size, switch2diag::Nonzero(p.at_draw.data(), p.at_draw.size()),
+      switch2diag::ExportedPages(fetch.BasePage() << 12, size), vs->hash, ps ? ps->hash : 0));
+  c.pending.push_back(std::move(p));
+  if (kind == 0 || kind == 1 || kind == 2 || kind == 3) {
+    Switch2SaveShader(vs);
+    Switch2SaveShader(ps);
+  }
+}
+
+void Switch2CaptureDrawLocked(const GuestDevice &device, const ShaderRecord *vs, const ShaderRecord *ps,
+                              const VertexDeclarationRecord *declaration, u32 texture_mask) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  auto &c = g_switch2_capture;
+  if (!vs)
+    return;
+  auto &diag = switch2diag::S();
+  const auto now = std::chrono::steady_clock::now();
+  const bool ui = vs->hash == 0x9A1FD859D95C39E7ull || (ps && ps->hash == 0x8A85534A20512E9Eull);
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    if (!(texture_mask & (1u << r)))
+      continue;
+    const TextureFetch fetch = DeviceTextureFetch(device.dev(), r);
+    if (!fetch.IsTexture() || fetch.Dimension() != TextureDimension::Tex2D)
+      continue;
+    u32 w = 0, h = 0, d = 0;
+    fetch.Size(w, h, d);
+    const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    if (!va)
+      continue;
+    const u32 phys = (fetch.BasePage() << 12) & 0x1FFFFFFFu;
+    const bool text = (ps && (ps->hash == 0x391A6DB8C681E086ull || ps->hash == 0xB28B39A8FC3B512Dull)) ||
+                      vs->hash == 0x12C596C787A0A40Bull;
+    int kind = -1;
+    bool bone = false;
+    if (r == 16 && switch2diag::IsBone(fetch) && vs->entry && (vs->entry->textureFetchMask & (1u << 16)))
+      bone = true;
+
+    if (bone) {
+      if (!diag.gameplay) {
+        diag.gameplay = true;
+        diag.gameplay_start = now;
+        Switch2CaptureDir();
+        switch2diag::Note(fmt::format("gameplay started frame={}", TextureFrameLocked()));
+      }
+      HostTexture *t = Switch2DumpSourceLocked(va, fetch);
+      switch2diag::RegisterBone(fetch, va, t ? t->cpu_base : 0);
+      if (!t || !t->texture || (!t->uploaded && !t->gpu_written))
+        continue;
+      bool take = false;
+      {
+        std::lock_guard lock(diag.mutex);
+        for (auto &b : diag.bones) {
+          if (b.base != phys)
+            continue;
+          const bool due_check = b.captures == 0 || now - b.checked >= std::chrono::seconds(2);
+          if (!due_check)
+            break;
+          b.checked = now;
+          u32 size = 0;
+          const u8 *data = Switch2TextureGuestLocked(*t, fetch, size);
+          const bool nonzero = switch2diag::AnyNonzero(data, std::min<u32>(size, b.size));
+          static u32 status_logs = 0;
+          if (status_logs < 80) {
+            ++status_logs;
+            RGPU_INFO("[renut] bone status frame={} va={:08X} physical={:08X} cpu={:08X} nonzero={} vs={:016X} "
+                      "ps={:016X} dynamic={} lock_driven={} gpu_written={}",
+                      TextureFrameLocked(), va, phys, t->cpu_base, nonzero, vs->hash, ps ? ps->hash : 0, t->dynamic,
+                      t->lock_driven, t->gpu_written);
+          }
+          const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - b.first).count();
+          if (b.captures == 0)
+            take = true;
+          else if (b.captures == 1 && ((b.captured_zero && nonzero) || seconds >= 10))
+            take = true;
+          else if (b.captures == 1 && ps && !b.captured_color && seconds >= 2)
+            take = true;
+          if (take && c.counts[1] < 8) {
+            ++b.captures;
+            b.captured_zero = !nonzero;
+            b.captured_color |= ps != nullptr;
+          } else {
+            take = false;
+          }
+          break;
+        }
+      }
+      if (take)
+        Switch2QueueTexture(va, fetch, t, 1, r, vs, ps, declaration);
+      continue;
+    }
+
+    if (text && r == 0 && w == 1024 && h == 1024 && fetch.Format() == GpuTextureFormat::Fmt8 && !fetch.Tiled()) {
+      kind = 0;
+      if (!c.font_traced.count(phys) && c.font_traced.size() < 4) {
+        c.font_traced.insert(phys);
+        u32 pages[2] = {}, sizes[2] = {};
+        TextureGuestExtent(fetch, pages, sizes);
+        rex::switch2trace::Watch(rex::switch2trace::kFont, phys, sizes[0] ? sizes[0] : w * h, va);
+      }
+    } else if (w >= 32 && h >= 32 && phys) {
+      const u32 export_limit = diag.gameplay ? 10u : 4u;
+      const bool want_exports = c.counts[2] < export_limit && (!diag.gameplay || c.counts[2] - c.menu_exports < 6);
+      if (!c.extra.count(phys) && (want_exports || (ui && c.counts[3] < 3))) {
+        u32 pages[2] = {}, sizes[2] = {};
+        TextureGuestExtent(fetch, pages, sizes);
+        if (want_exports && diag.any_exported && switch2diag::ExportedPages(phys, sizes[0])) {
+          // Spread captures out, and give the UI its own chance by accepting any exported texture.
+          kind = 2;
+        } else if (ui && c.counts[3] < 3 && sizes[0] >= 512u * 1024u && sizes[0] <= 640u * 1024u &&
+                   !c.map_seen.count(phys)) {
+          // The minimap occupies 512 KB. Keep a capture for the menu and two for gameplay.
+          if (diag.gameplay || c.counts[3] == 0)
+            kind = 3;
+        }
+      }
+    }
+    if (kind < 0)
+      continue;
+    if (kind == 0) {
+      if (c.counts[0] >= 3)
+        continue;
+      if (c.counts[0] > 0) {
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - c.first[0]).count();
+        const int due = c.counts[0] == 1 ? 5 : 30;
+        if (seconds < due)
+          continue;
+      }
+    }
+    HostTexture *t = Switch2DumpSourceLocked(va, fetch);
+    if (!t || !t->texture || (!t->uploaded && !t->gpu_written))
+      continue;
+    uint32_t block = 1;
+    const uint32_t unit = DumpBlockBytes(t->host_format, block);
+    if (!unit || uint64_t(w) * h * unit / (uint64_t(block) * block) > 8ull * 1024 * 1024)
+      continue;
+    if (kind == 0) {
+      u32 size = 0;
+      const u8 *data = Switch2TextureGuestLocked(*t, fetch, size);
+      if (!c.font_waiting) {
+        c.font_waiting = true;
+        c.font_seen = now;
+      }
+      if (!switch2diag::AnyNonzero(data, size) && now - c.font_seen < std::chrono::seconds(2))
+        continue;
+    }
+    if (kind == 2 || kind == 3) {
+      c.extra.insert(phys);
+      c.map_seen.insert(phys);
+      if (kind == 2 && !diag.gameplay)
+        ++c.menu_exports;
+    }
+    Switch2QueueTexture(va, fetch, t, kind, r, vs, ps, declaration);
+  }
+}
+
+float Switch2Constant(const FloatConstants &constants, u32 r, u32 k) {
+  u32 word;
+  std::memcpy(&word, constants.Register(r) + k * 4, 4);
+  word = __builtin_bswap32(word);
+  float f;
+  std::memcpy(&f, &word, 4);
+  return f;
+}
+
+void Switch2SaveConstants(const std::filesystem::path &path, const ShaderRecord *shader,
+                          const FloatConstants &constants) {
+  if (!shader)
+    return;
+  std::string out;
+  for (u32 r = 0; r < 256; ++r) {
+    if (shader->entry && !((shader->entry->floatConstants[r / 32] >> (r % 32)) & 1u))
+      continue;
+    u32 words[4];
+    for (u32 k = 0; k < 4; ++k) {
+      std::memcpy(&words[k], constants.Register(r) + k * 4, 4);
+      words[k] = __builtin_bswap32(words[k]);
+    }
+    out += fmt::format("c{} = {:g} {:g} {:g} {:g}  raw {:08X} {:08X} {:08X} {:08X}\n", r,
+                       Switch2Constant(constants, r, 0), Switch2Constant(constants, r, 1),
+                       Switch2Constant(constants, r, 2), Switch2Constant(constants, r, 3), words[0], words[1],
+                       words[2], words[3]);
+  }
+  switch2diag::Write(path, {}, out.data(), out.size());
+}
+
+// Before the copy kernel may replace the export draw with a buffer copy.
+void Switch2CaptureExportDrawLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
+                                    const ShaderRecord *ps, const u32 *shader_strides,
+                                    const VertexDeclarationRecord *declaration, const Geometry &g,
+                                    const FloatConstants &vs_constants, const MemExportStream *exports, u32 count,
+                                    bool prepared) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  if (!vs || !count)
+    return;
+  auto &c = g_switch2_capture;
+  auto &diag = switch2diag::S();
+  const uint64_t frame = TextureFrameLocked();
+  for (u32 i = 0; i < count; ++i) {
+    const auto &e = exports[i];
+    switch2diag::Trace(switch2diag::kExport, "memory export window", e.base, e.size,
+                       fmt::format(" vs={:016X} ps={:016X} format={} endian={} prepared={}", vs->hash,
+                                   ps ? ps->hash : 0, e.format, e.endian, prepared));
+    const uint64_t key = vs->hash ^ (uint64_t(e.base) << 32) ^ e.size ^ (diag.gameplay ? 0x8000000000000000ull : 0);
+    if (c.export_logs < 160 && (c.export_seen.insert(key).second || !prepared)) {
+      ++c.export_logs;
+      Switch2CaptureDir();
+      switch2diag::Note(fmt::format(
+          "memory export draw frame={} vs={:016X} ps={:016X} window={:08X}+{:X} format={} endian={} num={} "
+          "primitive={} count={} prepared={} gameplay={}",
+          frame, vs->hash, ps ? ps->hash : 0, e.base, e.size, e.format, e.endian, e.num_format, u32(call.primitive),
+          call.count, prepared, diag.gameplay));
+      if (c.shaders.size() < 64)
+        Switch2SaveShader(vs);
+    }
+  }
+  if (!prepared || vs->hash != 0xBE95EE803D59E654ull || count != 1 || !declaration)
+    return;
+  float k[8];
+  for (u32 r = 0; r < 2; ++r)
+    for (u32 j = 0; j < 4; ++j)
+      k[r * 4 + j] = Switch2Constant(vs_constants, r, j);
+  u32 stream = kMaxVertexStreams;
+  for (u32 i = 0; i < kMaxVertexStreams; ++i)
+    if (declaration->layout.streams[i].used) {
+      stream = i;
+      break;
+    }
+  if (stream == kMaxVertexStreams)
+    return;
+  for (float v : k)
+    if (!std::isfinite(v) || std::fabs(v) > 1.0e9f)
+      return;
+  const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+  const u32 base = device.VertexFetchWord(fetch_index, 0) & ~3u;
+  const uint64_t src = uint64_t(base & 0x1FFFFFFFu) + uint64_t(g.first_vertex) * 64;
+  const uint64_t bytes = uint64_t(g.vertex_count) * 64;
+  const int64_t dest_index = int64_t(k[1] - 8388608.0f) +
+                             8 * (int64_t(g.first_vertex) - int64_t(std::trunc(k[4])) + int64_t(std::trunc(k[5])));
+  if (dest_index < 0 || !bytes)
+    return;
+  const uint64_t dst = uint64_t(exports[0].base) + uint64_t(dest_index) * 8;
+  if (dst + bytes > 0x20000000ull || src + bytes > 0x20000000ull)
+    return;
+  (void)shader_strides;
+  switch2diag::MarkExported(u32(dst), u32(bytes));
+  switch2diag::Trace(switch2diag::kExport, "copy kernel destination", u32(dst), u32(bytes),
+                     fmt::format(" source={:08X}", src));
+  switch2diag::Trace(switch2diag::kExport, "copy kernel source", u32(src), u32(bytes),
+                     fmt::format(" destination={:08X}", dst));
+  if (c.copies.size() >= 64)
+    c.copies.erase(c.copies.begin());
+  c.copies.push_back({u32(src), u32(dst), u32(bytes), frame});
+  if (c.copy_logs < 160) {
+    ++c.copy_logs;
+    Switch2CaptureDir();
+    switch2diag::Note(fmt::format("copy kernel frame={} {:08X} -> {:08X} bytes={} source_nonzero={}", frame, src, dst,
+                                  bytes, switch2diag::AnyNonzero(GuestPhysicalPtr<const u8>(u32(src)),
+                                                                 size_t(std::min<uint64_t>(bytes, 65536)))));
+  }
+  // Save the source of a few moves, preferring 512 KB moves (the minimap's size).
+  const u32 phase_limit = diag.gameplay ? 6u : 3u;
+  if (c.copy_dumps < phase_limit && (bytes == 512u * 1024u || c.copy_logs % 16 == 1)) {
+    const u32 index = ++c.copy_dumps;
+    const auto dir = std::filesystem::path(Switch2CaptureDir()) / fmt::format("copy_{}", index);
+    const u32 n = u32(std::min<uint64_t>(bytes, 512u * 1024u));
+    switch2diag::Write(dir / "source.bin",
+                       fmt::format("RNRAW1 copy source {:08X} destination {:08X} bytes {} frame {}", src, dst, bytes,
+                                   frame),
+                       GuestPhysicalPtr<const u8>(u32(src)), n);
+    switch2diag::Write(dir / "destination_before.bin",
+                       fmt::format("RNRAW1 destination {:08X} bytes {} frame {}", dst, bytes, frame),
+                       GuestPhysicalPtr<const u8>(u32(dst)), n);
+    switch2diag::Note(fmt::format("copy {} frame={} source={:08X} destination={:08X} bytes={}", index, frame, src, dst,
+                                  bytes));
+  }
+}
+
+// Log export draws as soon as their streams are known, before any later rejection.
+// Returns an identifier for the logged draw, or zero when this draw is not logged.
+u32 Switch2LogEarlyExportLocked(const DrawCall &call, const ShaderRecord *vs, const ShaderRecord *ps,
+                                const FloatConstants &vs_constants, const FloatConstants &ps_constants,
+                                const MemExportStream *exports, u32 count, const char *stage) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return 0;
+  const bool copy_kernel = (vs && vs->hash == 0xBE95EE803D59E654ull) ||
+                           (ps && ps->hash == 0xBE95EE803D59E654ull);
+  struct Summary {
+    const ShaderCacheEntry *entry = nullptr;
+    bool exports = false;
+  };
+  static Summary cache[256];
+  const auto has_exports = [](const ShaderRecord *r) {
+    if (!r || !r->entry)
+      return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(r->entry);
+    Summary &c = cache[((a >> 3) ^ (a >> 11)) & 255];
+    if (c.entry != r->entry) {
+      u32 any = 0;
+      for (const u32 m : r->entry->memExportConstants)
+        any |= m;
+      c.entry = r->entry;
+      c.exports = any != 0;
+    }
+    return c.exports;
+  };
+  const bool vs_exports = has_exports(vs);
+  const bool ps_exports = has_exports(ps);
+  if (!count && !copy_kernel && !vs_exports && !ps_exports)
+    return 0;
+
+  static u32 sequence = 0, logs[2] = {};
+  static std::unordered_set<uint64_t> seen;
+  const bool gameplay = switch2diag::S().gameplay;
+  uint64_t key = (vs ? vs->hash : 0) ^ ((ps ? ps->hash : 0) * 0x9E3779B97F4A7C15ull);
+  key ^= uint64_t(count) << 56;
+  key ^= gameplay ? 0xD1B54A32D192ED03ull : 0;
+  for (u32 i = 0; i < count; ++i)
+    key = (key ^ (uint64_t(exports[i].base) << 32 | exports[i].size)) * 1099511628211ull;
+  if (stage[0] != 'g')
+    key ^= 0x1234567ull;
+
+  for (u32 i = 0; i < count; ++i) {
+    rex::switch2trace::Record("gpu memory export", nullptr, 0xA0000000u + exports[i].base,
+                              u32(vs ? vs->hash : 0), exports[i].size, 0);
+  }
+
+  const u32 phase = gameplay ? 1 : 0;
+  if (logs[phase] >= 80 || !seen.insert(key).second)
+    return 0;
+  ++logs[phase];
+  const u32 id = ++sequence;
+
+  std::string descriptors;
+  const auto describe = [&](const char *name, const ShaderRecord *r, const FloatConstants &constants) {
+    if (!r)
+      return;
+    if (!r->entry) {
+      descriptors += fmt::format(" {}=no-cache-entry", name);
+      return;
+    }
+    for (u32 word = 0; word < 8; ++word) {
+      for (u32 bits = r->entry->memExportConstants[word]; bits; bits &= bits - 1) {
+        const u32 reg = word * 32 + u32(std::countr_zero(bits));
+        const auto *w = reinterpret_cast<const be_u32 *>(constants.Register(reg));
+        descriptors += fmt::format(" {} c{}={:08X},{:08X},{:08X},{:08X}", name, reg, u32(w[0]), u32(w[1]),
+                                   u32(w[2]), u32(w[3]));
+      }
+    }
+    if (copy_kernel && r == vs) {
+      for (u32 reg = 0; reg < 2; ++reg) {
+        const auto *w = reinterpret_cast<const be_u32 *>(constants.Register(reg));
+        descriptors += fmt::format(" copy c{}={:08X},{:08X},{:08X},{:08X}", reg, u32(w[0]), u32(w[1]),
+                                   u32(w[2]), u32(w[3]));
+      }
+    }
+  };
+  describe("vs", vs, vs_constants);
+  describe("ps", ps, ps_constants);
+  std::string streams;
+  for (u32 i = 0; i < count; ++i)
+    streams += fmt::format(" [{:08X}+{:X} format={} endian={}]", exports[i].base, exports[i].size,
+                           exports[i].format, exports[i].endian);
+  Switch2CaptureDir();
+  switch2diag::Note(fmt::format(
+      "early memory export id={} frame={} stage={} vs={:016X} ps={:016X} copy_kernel={} primitive={} count={} "
+      "streams={}{} constants:{}",
+      id, TextureFrameLocked(), stage, vs ? vs->hash : 0, ps ? ps->hash : 0, copy_kernel, u32(call.primitive),
+      call.count, count, streams, descriptors));
+  return id;
+}
+
+struct Switch2EarlyExportResult {
+  u32 id = 0;
+  bool reached_preparation = false;
+  bool prepared = false;
+};
+Switch2EarlyExportResult g_switch2_early_export;
+
+void Switch2CaptureGeometryLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
+                                  const ShaderRecord *ps, const u32 *shader_strides,
+                                  const VertexDeclarationRecord *declaration, const Geometry &g,
+                                  const FloatConstants &vs_constants, const FloatConstants &ps_constants,
+                                  const GpuStreams &gpu, const SharedConstants &sc, const Targets &targets,
+                                  bool screen_space, u32 texture_mask, u32 export_count) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  if (!vs || !declaration || export_count)
+    return;
+  auto &c = g_switch2_capture;
+  auto &diag = switch2diag::S();
+  if (c.tess_count >= 5 && c.scene_count >= 8 && c.skin_count >= 2)
+    return;
+  const u32 depth_control = u32(device.dev().m_ControlPacket.DepthControl);
+  const bool scene = targets.depth && !targets.stand_in && !screen_space && (depth_control & 2u);
+  if (!scene && !call.tessellation)
+    return;
+
+  bool skinned = false;
+  if (vs->entry && (vs->entry->textureFetchMask & (1u << 16)))
+    skinned = switch2diag::IsBone(DeviceTextureFetch(device.dev(), 16));
+
+  const auto now = std::chrono::steady_clock::now();
+  int kind = -1;  // 0 tessellated, 1 terrain candidate, 2 skinned
+  if (call.tessellation) {
+    if (diag.gameplay ? c.tess_count < 5 : c.tess_menu < 1)
+      kind = 0;
+  } else if (diag.gameplay && skinned) {
+    if (c.skin_count < 2 && (ps || c.skin_count == 0))
+      kind = 2;
+  } else if (diag.gameplay && scene && ps && c.scene_count < 8) {
+    // Terrain has no fixed shader identifier here. Sample distinct unskinned 3D draws,
+    // including depth-only passes only when they are tessellated.
+    if (call.count >= 3)
+      kind = 1;
+  }
+  if (kind < 0)
+    return;
+
+  const uint64_t key = vs->hash ^ (uint64_t(kind) << 60) ^ (uint64_t(call.primitive) * 0x9E3779B97F4A7C15ull) ^
+                       (diag.gameplay ? 1ull : 0ull);
+  if (c.geometry_seen.count(key))
+    return;
+
+  if (kind == 1) {
+    // Prefer draws that sample several textures, as blended terrain usually does.
+    const u32 textures = u32(__builtin_popcount(texture_mask));
+    if (c.scene_count < 5 && textures < 3)
+      return;
+    if (c.scene_count > 0 && now - c.geometry_last < std::chrono::milliseconds(700))
+      return;
+  }
+  c.geometry_seen.insert(key);
+  static const char *const names[] = {"tessellated", "terrain", "skinned"};
+  u32 index = 0;
+  if (kind == 0) {
+    if (!diag.gameplay)
+      ++c.tess_menu;
+    index = ++c.tess_count;
+    if (!diag.gameplay) {
+      // Menu tessellation uses a separate numbering below; keep the gameplay allowance.
+      --c.tess_count;
+      index = 0;
+    }
+  } else if (kind == 1) {
+    index = ++c.scene_count;
+    c.geometry_last = now;
+  } else {
+    index = ++c.skin_count;
+  }
+  const std::string name = fmt::format("{}_{}", names[kind], index);
+  const auto dir = std::filesystem::path(Switch2CaptureDir()) / ("geometry_" + name);
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+
+  const d3d::Device &dev = device.dev();
+  const d3d::ValuesPacket &v = dev.m_ValuesPacket;
+  std::string info = fmt::format(
+      "{} frame={} vs={:016X} ps={:016X} primitive={} tessellation={} indexed={} count={} start_vertex={} "
+      "base_vertex={} start_index={}\n"
+      "host indexed={} index_count={} vertex_count={} first_vertex={} vertex_range={} instances={} per_instance={}\n"
+      "tessellation constants={} {} {} {} control={:08X} min={:g} max={:g}\n"
+      "viewport scale/offset x={:g}/{:g} y={:g}/{:g} z={:g}/{:g} depth_control={:08X} mode_control={:08X} "
+      "clip_control={:08X}\n"
+      "target={}x{} colours={} depth={}\nlayout:{}\n",
+      name, TextureFrameLocked(), vs->hash, ps ? ps->hash : 0, u32(call.primitive), call.tessellation, call.indexed,
+      call.count, call.start_vertex, call.base_vertex, call.start_index, g.indexed, g.index_count, g.vertex_count,
+      g.first_vertex, g.vertex_range, g.instance_count, g.per_instance, sc.tessellation[0], sc.tessellation[1],
+      sc.tessellation[2], sc.tessellation[3], device.U32(d3d::kDeviceOffsetTessellationControl),
+      device.F32(d3d::kDeviceOffsetMinTessellationLevel), device.F32(d3d::kDeviceOffsetMaxTessellationLevel),
+      float(v.VportXScale), float(v.VportXOffset), float(v.VportYScale), float(v.VportYOffset), float(v.VportZScale),
+      float(v.VportZOffset), depth_control, u32(dev.m_ControlPacket.ModeControl),
+      u32(dev.m_ControlPacket.ClipControl), targets.width, targets.height, targets.color_count, targets.depth != nullptr,
+      Switch2Layout(declaration));
+
+  for (u32 stream = 0; stream < kMaxVertexStreams; ++stream) {
+    const HostVertexStream &hs = declaration->layout.streams[stream];
+    if (!hs.used)
+      continue;
+    const StreamSource src = GetStreamSource(device, call, *vs, shader_strides, stream);
+    const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+    const u32 w0 = device.VertexFetchWord(fetch_index, 0);
+    const u32 w1 = device.VertexFetchWord(fetch_index, 1);
+    u32 first = g.first_vertex;
+    if (first >= src.vertex_count)
+      first = 0;
+    u32 count = src.data && src.stride ? std::min<u32>(src.vertex_count - first, g.vertex_range ? g.vertex_range : call.count)
+                                       : 0;
+    if (src.stride)
+      count = std::min<u32>(count, (256u * 1024u) / src.stride);
+    info += fmt::format("stream {} fetch={:08X} {:08X} cpu={:08X} stride={} host_stride={} endian={} available={} "
+                        "saved_first={} saved_count={} from_export={}\n",
+                        stream, w0, w1, src.cpu_address, src.stride, hs.host_stride, src.endian, src.vertex_count,
+                        first, count, gpu.bytes[stream]);
+    if (count) {
+      const u8 *data = src.data + size_t(first) * src.stride;
+      if (kind == 1) {
+        u32 physical = (w0 & ~3u) & 0x1FFFFFFFu;
+        if (src.cpu_address)
+          rex::switch2trace::Physical(src.cpu_address, physical);
+        rex::switch2trace::Watch(rex::switch2trace::kTerrain, physical + first * src.stride, count * src.stride,
+                                 device.U32(d3d::kDeviceOffsetVertexShader));
+      }
+      switch2diag::Write(dir / fmt::format("stream_{}_guest.bin", stream),
+                         fmt::format("RNRAW1 first {} count {} stride {} endian {}", first, count, src.stride,
+                                     src.endian),
+                         data, size_t(count) * src.stride);
+      if (hs.host_stride && hs.host_stride <= 1024) {
+        const u32 converted_count = std::min<u32>(count, (256u * 1024u) / hs.host_stride);
+        std::vector<u8> converted(size_t(converted_count) * hs.host_stride);
+        ConvertVertices(hs, data, src.stride, converted_count, src.endian, converted.data());
+        switch2diag::Write(dir / fmt::format("stream_{}_host.bin", stream),
+                           fmt::format("RNRAW1 first {} count {} stride {}", first, converted_count, hs.host_stride),
+                           converted.data(), converted.size());
+      }
+    }
+  }
+
+  // Shader vertex fetches, which tessellated and terrain shaders may use directly.
+  const u32 fetch_mask = vs->entry ? vs->entry->vertexFetchMemoryMask : 0;
+  for (u32 bit = 0; bit < 32; ++bit) {
+    if (!(fetch_mask & (1u << bit)))
+      continue;
+    const u32 index = 64 + bit;
+    const u32 w0 = device.VertexFetchWord(index, 0), w1 = device.VertexFetchWord(index, 1);
+    const u32 base = w0 & ~3u;
+    const u32 phys = base & 0x1FFFFFFFu;
+    const u32 size = std::min<u32>(w1 & 0x3FFFFFCu, 0x20000000u - phys);
+    info += fmt::format("vertex fetch {} address={:08X} size={} endian={} exported_pages={}\n", index, base, size,
+                        w1 & 3, switch2diag::ExportedPages(phys, size));
+    if (base && size && kind == 1) {
+      const u32 physical = phys;
+      rex::switch2trace::Watch(rex::switch2trace::kTerrain, physical, std::min<u32>(size, 128u * 1024u),
+                               device.U32(d3d::kDeviceOffsetVertexShader));
+    }
+    if (base && size)
+      switch2diag::Write(dir / fmt::format("fetch_{}.bin", index),
+                         fmt::format("RNRAW1 address {:08X} size {} endian {}", base, size, w1 & 3),
+                         GuestPhysicalPtr<const u8>(phys), std::min<u32>(size, 128u * 1024u));
+  }
+
+  const bool adaptive = call.tessellation && (device.U32(d3d::kDeviceOffsetTessellationControl) & 3u) == 2u;
+  if (call.indexed || adaptive) {
+    const u8 *indices = nullptr;
+    bool is32 = false;
+    u32 endian = 0;
+    u32 address = 0, buffer_size = 0;
+    uint64_t count = call.count;
+    if (adaptive)
+      count *= call.primitive == kTrianglePatch ? 3u : 4u;
+    if (call.up_indices && !adaptive) {
+      is32 = call.up_indices_32;
+      endian = is32 ? 2 : 1;
+      indices = call.up_indices + size_t(call.start_index) * (is32 ? 4 : 2);
+    } else if (const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer))) {
+      const u32 common = ib->resource.Common;
+      is32 = adaptive || (common & d3d::kIndexBufferCommon32Bit) != 0;
+      endian = d3d::IndexBufferEndian(common);
+      address = ib->Address;
+      buffer_size = ib->Size;
+      const u8 *base = AddressPtr(address);
+      const uint64_t offset = uint64_t(call.start_index) * (is32 ? 4 : 2);
+      if (base) {
+        indices = base + offset;
+        if (buffer_size) {
+          if (offset >= buffer_size)
+            indices = nullptr;
+          else
+            count = std::min<uint64_t>(count, (buffer_size - offset) / (is32 ? 4 : 2));
+        }
+      }
+    }
+    count = std::min<uint64_t>(count, 65536);
+    info += fmt::format("indices address={:08X} buffer_size={} is32={} endian={} adaptive={} saved_count={}\n", address,
+                        buffer_size, is32, endian, adaptive, indices ? count : 0);
+    if (indices && count) {
+      const u32 width = is32 ? 4 : 2;
+      if (kind == 1 && address) {
+        u32 physical = address;
+        if (address >= 0x20000000u)
+          rex::switch2trace::Physical(address, physical);
+        rex::switch2trace::Watch(rex::switch2trace::kTerrain, physical + call.start_index * width,
+                                 u32(count) * width, device.U32(d3d::kDeviceOffsetIndexBuffer));
+      }
+      std::vector<u32> decoded(static_cast<size_t>(count));
+      for (size_t i = 0; i < decoded.size(); ++i) {
+        if (is32) {
+          u32 value;
+          std::memcpy(&value, indices + i * 4, 4);
+          if (endian == 2)
+            value = __builtin_bswap32(value);
+          else if (endian == 1)
+            value = ((value & 0x00FF00FFu) << 8) | ((value >> 8) & 0x00FF00FFu);
+          else if (endian == 3)
+            value = (value << 16) | (value >> 16);
+          decoded[i] = value;
+        } else {
+          uint16_t value;
+          std::memcpy(&value, indices + i * 2, 2);
+          if (endian == 1 || endian == 2)
+            value = uint16_t((value >> 8) | (value << 8));
+          decoded[i] = value;
+        }
+      }
+      switch2diag::Write(dir / "indices_guest.bin", fmt::format("RNRAW1 count {} width {} endian {}", count, width, endian),
+                         indices, size_t(count) * width);
+      switch2diag::Write(dir / "indices_decoded.bin", fmt::format("RNRAW1 uint32 little-endian count {}", count),
+                         decoded.data(), decoded.size() * 4);
+    }
+  }
+
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    if (!(texture_mask & (1u << r)))
+      continue;
+    const TextureFetch fetch = DeviceTextureFetch(dev, r);
+    if (!fetch.IsTexture())
+      continue;
+    u32 w = 0, h = 0, d = 0;
+    fetch.Size(w, h, d);
+    const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    info += fmt::format("texture {} va={:08X} {}x{}x{} fmt={} tiled={} endian={} physical={:08X} words={:08X},{:08X},"
+                        "{:08X} sampler={:08X}\n",
+                        r, va, w, h, d, u32(fetch.Format()), fetch.Tiled(), fetch.Endian(), fetch.BasePage() << 12,
+                        sc.texture_indices[0][r], sc.texture_indices[1][r], sc.texture_indices[2][r],
+                        sc.sampler_indices[r]);
+    if (kind != 2 && va && fetch.Dimension() == TextureDimension::Tex2D && c.counts[4] < 4 &&
+        !c.terrain_textures.count(fetch.BasePage()) && w && h) {
+      HostTexture *t = Switch2DumpSourceLocked(va, fetch);
+      uint32_t block = 1;
+      const uint32_t unit = t ? DumpBlockBytes(t->host_format, block) : 0;
+      if (t && t->texture && (t->uploaded || t->gpu_written) && unit &&
+          uint64_t(w) * h * unit / (uint64_t(block) * block) <= 4ull * 1024 * 1024) {
+        c.terrain_textures.insert(fetch.BasePage());
+        Switch2QueueTexture(va, fetch, t, 4, r, vs, ps, declaration);
+      }
+    }
+  }
+  switch2diag::Write(dir / "draw.txt", {}, info.data(), info.size());
+  Switch2SaveConstants(dir / "vs_constants.txt", vs, vs_constants);
+  Switch2SaveConstants(dir / "ps_constants.txt", ps, ps_constants);
+  Switch2SaveShader(vs);
+  Switch2SaveShader(ps);
+  switch2diag::Note(fmt::format("geometry {} frame={} vs={:016X} ps={:016X} primitive={} tessellation={} count={}",
+                                name, TextureFrameLocked(), vs->hash, ps ? ps->hash : 0, u32(call.primitive),
+                                call.tessellation, call.count));
+}
+#endif
 
 // tw2de: the stand-in target of exporting draws without one (see DrawStateLocked): a 64x16 8_8_8_8 surface in the
 // last EDRAM tile, described by a header of its own in guest memory.
@@ -7686,6 +8627,10 @@ void FrameDumpDrawLocked(const GuestDevice &device, const DrawCall &call, const 
       }
     }
   }
+#if defined(__SWITCH2__)
+  if (t.color_count > 1)
+    line += fmt::format(" | blend1 {:08X}", u32(cp.BlendControl1));
+#endif
   line += '\n';
   std::fputs(line.c_str(), g_dump.file);
   FrameDumpShaderLocked(vs);
@@ -7693,6 +8638,7 @@ void FrameDumpDrawLocked(const GuestDevice &device, const DrawCall &call, const 
   // tw2de (2026-10-31, tw2de_frame_dump_probe): read back once this draw is recorded (FrameDumpFlushLocked).
   g_dump.probe_target = t.color_count ? t.colors[0] : nullptr;
   g_dump.probe_draw = int(g_dump.draw) - 1;
+  g_dump.probe_gbuffer = t.color_count == 2 && t.depth != nullptr;
 }
 
 // tw2de (2026-10-31, tw2de_frame_dump): the pixel shader's float constants it reads ("psc:"), after the draw's lines.
@@ -8817,6 +9763,14 @@ uint64_t g_tw2_inert_skipped = 0;
     if (!ps || exports(ps))
       return false;
   }
+#if defined(__SWITCH2__)
+  if (vs->hash == 0xBE95EE803D59E654ull && RexSwitch2DiagnosticsEnabled()) {
+    static u32 logged = 0;
+    if (logged++ < 8)
+      switch2diag::Note(fmt::format("early memory export skipped as inert: copy kernel vs={:016X} frame={}",
+                                    vs->hash, TextureFrameLocked()));
+  }
+#endif
   return true;
 }
 
@@ -9077,6 +10031,10 @@ int MeshRepeatDrawLocked(const u8 *device_state, const DrawCall &call, const Rep
   }
   if (!MeshPlainModesLocked() || g_dump.probe_target || !g_dump.pending.empty())
     return -5;
+#if defined(__SWITCH2__)
+  if (!g_switch2_capture.pending.empty())
+    return -5;
+#endif
   // The targets, the key and the framebuffer: as their memos' hits test.
   const uint64_t surface_epoch = SurfaceEpochLocked();
   if (g_targets_reuse.epoch != surface_epoch || g_key_reuse.surface_epoch != surface_epoch ||
@@ -9350,7 +10308,1270 @@ void ChainClassesNote(const u8 *device_state, const DrawCall &call, const Replay
   counts.clear();
 }
 
+#if defined(__SWITCH__)
+extern "C" int Tw2deMenuReached();
+extern "C" int Tw2deMenuDiagArmed();
+extern "C" int Tw2deMenuDiagWindow();
+
+float MenuGuestFloat(const u8 *p, bool swap32) {
+  if (!p)
+    return 0.0f;
+  u32 bits = 0;
+  std::memcpy(&bits, p, 4);
+  if (swap32)
+    bits = __builtin_bswap32(bits);
+  float value = 0.0f;
+  std::memcpy(&value, &bits, 4);
+  return value;
+}
+
+// First menu draws: shader, pipeline accept/reject, and a few vertex positions.
+uint32_t g_menu_draws_since_clear = 0;
+u32 g_menu_draw_rt = 0;
+uint32_t g_menu_text_draws = 0;
+u32 g_menu_text_mask = 0;
+u32 g_menu_text_rt = 0;
+u32 g_menu_text_ps_nonzero = 0;
+float g_menu_text_ps_rgb = 0.0f;
+float g_menu_text_ps_a = 0.0f;
+
+extern "C" uint32_t Tw2deMenuTextDraws() { return g_menu_text_draws; }
+
+std::atomic<uint32_t> g_menu_a_seq{0};
+
+extern "C" void Tw2deNoteMenuAPress() { g_menu_a_seq.fetch_add(1, std::memory_order_relaxed); }
+
+extern "C" uint32_t Tw2deMenuASeq() { return g_menu_a_seq.load(std::memory_order_relaxed); }
+extern "C" u32 Tw2deMenuTextMask() { return g_menu_text_mask; }
+extern "C" u32 Tw2deMenuTextRt() { return g_menu_text_rt; }
+extern "C" u32 Tw2deMenuTextPsNonzero() { return g_menu_text_ps_nonzero; }
+extern "C" float Tw2deMenuTextPsRgb() { return g_menu_text_ps_rgb; }
+extern "C" float Tw2deMenuTextPsA() { return g_menu_text_ps_a; }
+
+const void *g_menu_draw_cmd = nullptr;
+uint64_t g_menu_draw_gen = 0;
+float g_menu_clip_ndc[3][2] = {};
+uint64_t g_menu_clip_vs = 0;
+uint32_t g_menu_clip_n = 0;
+bool g_menu_text_draw_read = false;
+bool g_menu_first_draw_read = false;
+std::unique_ptr<plume::RenderShader> g_menu_const_ps;
+// Constant magenta fragment shader, location 0, no inputs. Diagnostic only.
+static const uint32_t kMenuConstPsSpirv[] = {
+    0x07230203u, 0x00010000u, 0x0008000Bu, 0x0000000Du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000Bu,
+    0x00000001u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u, 0x0003000Eu, 0x00000000u, 0x00000001u,
+    0x0006000Fu, 0x00000004u, 0x00000004u, 0x6E69616Du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+    0x00000007u, 0x00030003u, 0x00000002u, 0x000001C2u, 0x00040005u, 0x00000004u, 0x6E69616Du, 0x00000000u,
+    0x00030005u, 0x00000009u, 0x0030436Fu, 0x00040047u, 0x00000009u, 0x0000001Eu, 0x00000000u, 0x00020013u,
+    0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u,
+    0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u, 0x00000007u, 0x0004003Bu,
+    0x00000008u, 0x00000009u, 0x00000003u, 0x0004002Bu, 0x00000006u, 0x0000000Au, 0x3F800000u, 0x0004002Bu,
+    0x00000006u, 0x0000000Bu, 0x00000000u, 0x0007002Cu, 0x00000007u, 0x0000000Cu, 0x0000000Au, 0x0000000Bu,
+    0x0000000Au, 0x0000000Au, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200F8u,
+    0x00000005u, 0x0003003Eu, 0x00000009u, 0x0000000Cu, 0x000100FDu, 0x00010038u,
+};
+// Diagnostic: first menu text draws write interpolator colour, location 16.
+static const uint32_t kMenuInterpPsSpirv[] = {
+    0x07230203u, 0x00010000u, 0x00000000u, 0x0000000Cu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000Eu,
+    0x00000000u, 0x00000001u, 0x0007000Fu, 0x00000004u, 0x00000009u, 0x6E69616Du, 0x00000000u, 0x00000007u,
+    0x00000008u, 0x00030010u, 0x00000009u, 0x00000007u, 0x00040047u, 0x00000007u, 0x0000001Eu, 0x00000010u,
+    0x00040047u, 0x00000008u, 0x0000001Eu, 0x00000000u, 0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u,
+    0x00000001u, 0x00030016u, 0x00000003u, 0x00000020u, 0x00040017u, 0x00000004u, 0x00000003u, 0x00000004u,
+    0x00040020u, 0x00000005u, 0x00000001u, 0x00000004u, 0x00040020u, 0x00000006u, 0x00000003u, 0x00000004u,
+    0x0004003Bu, 0x00000005u, 0x00000007u, 0x00000001u, 0x0004003Bu, 0x00000006u, 0x00000008u, 0x00000003u,
+    0x00050036u, 0x00000001u, 0x00000009u, 0x00000000u, 0x00000002u, 0x000200F8u, 0x0000000Au, 0x0004003Du,
+    0x00000004u, 0x0000000Bu, 0x00000007u, 0x0003003Eu, 0x00000008u, 0x0000000Bu, 0x000100FDu, 0x00010038u,
+};
+constexpr uint32_t kMenuInterpPsReserved = 0x1000u;
+static const char kMenuInterpPsKey = 0;
+std::unique_ptr<plume::RenderShader> g_menu_interp_ps;
+bool g_menu_interp_ps_bound = false;
+
+void LogMenuPipeLocked(const PipelineKey &key, plume::RenderPipeline *pipeline, const Targets &targets,
+                       plume::RenderCommandList *cmd, const ShaderRecord *vs, const ShaderRecord *ps,
+                       plume::RenderShader *host_vs, plume::RenderShader *host_ps) {
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow())
+    return;
+  static uint32_t logged = 0;
+  const bool text = ps && ps->hash == 0x391A6DB8C681E086ull;
+  static uint32_t text_logged = 0;
+  if (logged >= 48 && !(text && text_logged < 16))
+    return;
+  ++logged;
+  if (text)
+    ++text_logged;
+  auto &s = State();
+  const HostSurface *color = targets.color_count ? targets.colors[0] : nullptr;
+  g_menu_draw_cmd = cmd;
+  g_menu_draw_gen = s.list_generation;
+  RexSwitchBootLogf(
+      "menu pipe n=%u pipe=%d bound=%d vshost=%d pshost=%d vsmod=%u psmod=%u vs=%016llX ps=%016llX "
+      "colors=%u fmt=%u keyfmt=%u samples=%u blend=%08X mask=%04X write=%X trim=%X skip=%u alphaf=%u rt=%08X rtex=%d "
+      "rtfmt=%u rtsamples=%u cmd=%d gen=%llu list_draws=%u fb=%d",
+      logged, pipeline ? 1 : 0, g_bound.pipeline == pipeline ? 1 : 0, host_vs ? 1 : 0, host_ps ? 1 : 0,
+      vs && vs->entry ? vs->entry->spirvSize : 0u, ps && ps->entry ? ps->entry->spirvSize : 0u,
+      vs ? (unsigned long long)vs->hash : 0ull, ps ? (unsigned long long)ps->hash : 0ull, key.color_count,
+      color ? u32(color->format) : 0u, key.color_count ? u32(key.color_formats[0]) : 0u, key.samples,
+      key.blend_control[0], key.color_mask, key.color_mask & 0xFu, key.output_trim, key.blend_skip, key.alpha_func,
+      color ? color->guest_va : 0u, color && color->texture ? 1 : 0, color ? u32(color->format) : 0u,
+      color ? u32(color->samples) : 0u, cmd && cmd == s.command_list ? 1 : 0, (unsigned long long)s.list_generation,
+      s.list_draws, g_bound.framebuffer ? 1 : 0);
+}
+
+bool DrawMenuSolidLocked(HostSurface *surface) {
+  auto &s = State();
+  if (!surface || !surface->texture || !s.present_vs || !s.present_ps || !s.utility_layout ||
+      !Video::EnsureCommandListLocked())
+    return false;
+  static std::unique_ptr<plume::RenderTexture> solid;
+  static std::unique_ptr<plume::RenderTextureView> solid_view;
+  static uint32_t solid_slot = kInvalidDescriptor;
+  if (!solid) {
+    solid = s.device->createTexture(
+        plume::RenderTextureDesc::Texture2D(4, 4, 1, plume::RenderFormat::R8G8B8A8_UNORM));
+    if (!solid)
+      return false;
+    solid_view = solid->createTextureView(plume::RenderTextureViewDesc::Texture2D(plume::RenderFormat::R8G8B8A8_UNORM));
+    solid_slot = solid_view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (solid_slot == kInvalidDescriptor)
+      return false;
+    Video::SetTextureSlotLocked(solid_slot, solid.get(), solid_view.get());
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  {
+    UploadAllocation staging = Video::UploadsLocked().Allocate(256, 512);
+    if (!staging)
+      return false;
+    auto *texels = static_cast<uint8_t *>(staging.cpu);
+    for (uint32_t i = 0; i < 16; ++i) {
+      texels[i * 4 + 0] = 0xFF;
+      texels[i * 4 + 1] = 0x00;
+      texels[i * 4 + 2] = 0xFF;
+      texels[i * 4 + 3] = 0xFF;
+    }
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderTextureBarrier(solid.get(), plume::RenderTextureLayout::COPY_DEST));
+    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(solid.get(), 0, 0),
+                           plume::RenderTextureCopyLocation::PlacedFootprint(
+                               staging.ref.ref, plume::RenderFormat::R8G8B8A8_UNORM, 4, 4, 1, 4, staging.ref.offset),
+                           0, 0, 0, nullptr);
+  }
+  static std::unique_ptr<plume::RenderPipeline> solid_pipeline;
+  if (!solid_pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.present_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = surface->format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    desc.multisampling = plume::RenderMultisampling(surface->samples);
+    solid_pipeline = s.device->createGraphicsPipeline(desc);
+    if (!solid_pipeline)
+      return false;
+  }
+  HostSurface *colors[1] = {surface};
+  plume::RenderFramebuffer *framebuffer = GetFramebufferLocked(colors, 1, nullptr);
+  if (!framebuffer)
+    return false;
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(solid.get(), plume::RenderTextureLayout::SHADER_READ));
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(framebuffer);
+  const uint32_t w = surface->scale.Size(surface->width);
+  const uint32_t h = surface->scale.Size(surface->height);
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(w), float(h)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(solid_pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = 1.0f;
+  push.scale[1] = 1.0f;
+  push.texture_index = solid_slot;
+  push.sampler_index = kLinearClampSamplerSlot;
+  push.param0 = 1.0f;
+  push.param1 = 0.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  RexSwitchBootLogf(
+      "menu solid path vs=present_vs ps=present_ps layout=utility topo=list indexed=0 count=3 vb=0 depth=0 "
+      "blend=copy vp=positive cull=none fmt=%u samples=%u",
+      u32(surface->format), u32(surface->samples));
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  return true;
+}
+
+void LogMenuRasterLocked(const ViewportState &viewport, const Targets &targets, const ShaderRecord *vs,
+                         const ShaderRecord *ps) {
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow())
+    return;
+  static uint32_t logged = 0;
+  const bool text = ps && ps->hash == 0x391A6DB8C681E086ull;
+  static uint32_t text_logged = 0;
+  if (logged >= 32 && !(text && text_logged < 48))
+    return;
+  ++logged;
+  if (text)
+    ++text_logged;
+  const HostSurface *color = targets.color_count ? targets.colors[0] : nullptr;
+  const uint32_t tw = color ? color->width : 0u;
+  const uint32_t th = color ? color->height : 0u;
+  const plume::RenderViewport &guest_vp = viewport.viewport;
+  const plume::RenderViewport &host_vp = g_bound.viewport;
+  const plume::RenderRect &sc = g_bound.scissor;
+  float px[3] = {}, py[3] = {};
+  float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+  int inside = 0;
+  int ndc_inside = 0;
+  const bool clip_ok = g_menu_clip_n && vs && g_menu_clip_vs == vs->hash && g_bound.viewport_set;
+  if (clip_ok) {
+    min_x = max_x = host_vp.x + (g_menu_clip_ndc[0][0] * 0.5f + 0.5f) * host_vp.width;
+    min_y = max_y = host_vp.y + (g_menu_clip_ndc[0][1] * 0.5f + 0.5f) * host_vp.height;
+    for (u32 v = 0; v < 3; ++v) {
+      px[v] = host_vp.x + (g_menu_clip_ndc[v][0] * 0.5f + 0.5f) * host_vp.width;
+      py[v] = host_vp.y + (g_menu_clip_ndc[v][1] * 0.5f + 0.5f) * host_vp.height;
+      min_x = std::min(min_x, px[v]);
+      min_y = std::min(min_y, py[v]);
+      max_x = std::max(max_x, px[v]);
+      max_y = std::max(max_y, py[v]);
+      if (std::fabs(g_menu_clip_ndc[v][0]) <= 1.0f && std::fabs(g_menu_clip_ndc[v][1]) <= 1.0f)
+        ndc_inside = 1;
+    }
+    const float hit_l = std::max(min_x, float(sc.left));
+    const float hit_r = std::min(max_x, float(sc.right));
+    const float box_t = std::min(min_y, max_y);
+    const float box_b = std::max(min_y, max_y);
+    inside = hit_r > hit_l && std::min(box_b, float(sc.bottom)) > std::max(box_t, float(sc.top)) &&
+                     hit_r > 0.0f && std::min(box_b, float(th)) > 0.0f && hit_l < float(tw) &&
+                     std::max(box_t, 0.0f) < float(th)
+                 ? 1
+                 : 0;
+  }
+  RexSwitchBootLogf(
+      "menu raster n=%u vs=%016llX ps=%016llX vp=%.1f,%.1f,%.1f,%.1f hostvp=%.1f,%.1f,%.1f,%.1f "
+      "sc=%d,%d-%d,%d target=%ux%u ndc0=%.4f,%.4f ndc1=%.4f,%.4f ndc2=%.4f,%.4f "
+      "pix0=%.1f,%.1f pix1=%.1f,%.1f pix2=%.1f,%.1f bbox=%.1f,%.1f-%.1f,%.1f ndc_inside=%d inside=%d screen=%d",
+      logged, vs ? (unsigned long long)vs->hash : 0ull, ps ? (unsigned long long)ps->hash : 0ull, guest_vp.x,
+      guest_vp.y, guest_vp.width, guest_vp.height, host_vp.x, host_vp.y, host_vp.width, host_vp.height, sc.left,
+      sc.top, sc.right, sc.bottom, tw, th, g_menu_clip_ndc[0][0], g_menu_clip_ndc[0][1], g_menu_clip_ndc[1][0],
+      g_menu_clip_ndc[1][1], g_menu_clip_ndc[2][0], g_menu_clip_ndc[2][1], px[0], py[0], px[1], py[1], px[2],
+      py[2], min_x, min_y, max_x, max_y, ndc_inside, inside, viewport.screen_space ? 1 : 0);
+}
+
+[[maybe_unused]] plume::RenderShader *MenuConstPixelShaderLocked() {
+  if (g_menu_const_ps)
+    return g_menu_const_ps.get();
+  auto &s = State();
+  if (!s.device)
+    return nullptr;
+  g_menu_const_ps = s.device->createShader(kMenuConstPsSpirv, sizeof(kMenuConstPsSpirv), "main", HostShaderFormat());
+  if (!g_menu_const_ps)
+    RexSwitchBootLogf("menu const ps create failed");
+  else
+    g_menu_const_ps->setName("menu_const_ps");
+  return g_menu_const_ps.get();
+}
+
+plume::RenderShader *MenuInterpPixelShaderLocked() {
+  if (g_menu_interp_ps)
+    return g_menu_interp_ps.get();
+  auto &s = State();
+  if (!s.device)
+    return nullptr;
+  g_menu_interp_ps = s.device->createShader(kMenuInterpPsSpirv, sizeof(kMenuInterpPsSpirv), "main", HostShaderFormat());
+  if (!g_menu_interp_ps)
+    RexSwitchBootLogf("menu interp ps create failed");
+  else
+    g_menu_interp_ps->setName("menu_interp_ps");
+  return g_menu_interp_ps.get();
+}
+
+void ReadMenuTargetLocked(const char *tag, bool &done, const Targets &targets) {
+  if (done || !Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow())
+    return;
+  done = true;
+  auto &s = State();
+  HostSurface *surface = FindHostSurfaceLocked(0x44CE5710u);
+  const HostSurface *bound = targets.color_count ? targets.colors[0] : nullptr;
+  if (!surface || surface->depth || !surface->texture || !s.target_readback_pipeline ||
+      !s.target_readback_layout || !s.texture_set || !Video::EnsureCommandListLocked()) {
+    RexSwitchBootLogf("%s failed va=44CE5710 found=%d bound=%d", tag, surface ? 1 : 0,
+                      bound && bound == surface ? 1 : 0);
+    return;
+  }
+  const uint32_t width = surface->width;
+  const uint32_t height = surface->height;
+  const uint32_t slot = SurfaceSampleSlotLocked(surface);
+  if (slot == kInvalidDescriptor || !width || !height) {
+    RexSwitchBootLogf("%s failed va=44CE5710 reason=slot", tag);
+    return;
+  }
+  const uint64_t bytes = uint64_t(width) * height * 4;
+  std::unique_ptr<plume::RenderBuffer> output =
+      s.device->createBuffer(plume::RenderBufferDesc::DefaultBuffer(bytes, StorageBufferFlags()));
+  std::unique_ptr<plume::RenderBuffer> readback =
+      s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(bytes));
+  std::unique_ptr<plume::RenderDescriptorSet> set = detail::CreateTargetReadbackSet(s);
+  if (!output || !readback || !set) {
+    RexSwitchBootLogf("%s failed va=44CE5710 reason=buffer", tag);
+    return;
+  }
+  set->setBuffer(0, output.get());
+  const plume::RenderTextureLayout before = surface->layout;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  plume::RenderCommandList *cmd = s.command_list;
+  const plume::RenderTextureBarrier read(surface->texture.get(), plume::RenderTextureLayout::SHADER_READ);
+  const plume::RenderBufferBarrier write(output.get(), plume::RenderBufferAccess::WRITE);
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE, &write, 1, &read, 1);
+  cmd->setComputePipelineLayout(s.target_readback_layout.get());
+  cmd->setPipeline(s.target_readback_pipeline.get());
+  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(set.get(), 1);
+  TargetReadbackPush push{};
+  push.texture_index = slot;
+  push.width = width;
+  push.height = height;
+  push.scale_numerator = surface->scale.Numerator();
+  push.scale_denominator = surface->scale.Denominator();
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch((width + 7) / 8, (height + 7) / 8, 1);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderBufferBarrier(output.get(), plume::RenderBufferAccess::READ));
+  cmd->copyBufferRegion(plume::RenderBufferReference(readback.get()),
+                        plume::RenderBufferReference(output.get()), bytes);
+  detail::SubmitAndWaitLocked(s);
+  if (Video::EnsureCommandListLocked())
+    TransitionSurfaceLocked(surface, before == plume::RenderTextureLayout::UNKNOWN
+                                         ? plume::RenderTextureLayout::COLOR_WRITE
+                                         : before);
+  uint32_t nonzero = 0, max_r = 0, max_g = 0, max_b = 0;
+  int mapped = 0;
+  if (const auto *words = static_cast<const uint32_t *>(readback->map())) {
+    mapped = 1;
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        const uint32_t word = words[size_t(y) * width + x];
+        const uint32_t r = (word >> 8) & 255u;
+        const uint32_t g = (word >> 16) & 255u;
+        const uint32_t b = (word >> 24) & 255u;
+        max_r = std::max(max_r, r);
+        max_g = std::max(max_g, g);
+        max_b = std::max(max_b, b);
+        if (r | g | b)
+          ++nonzero;
+      }
+    }
+    readback->unmap();
+  }
+  RexSwitchBootLogf(
+      "%s va=44CE5710 found=1 %ux%u bound=%d mapped=%d nonzero=%u max=%u,%u,%u any=%d "
+      "slot=%u",
+      tag, width, height, bound && bound == surface ? 1 : 0, mapped, nonzero, max_r, max_g, max_b, nonzero ? 1 : 0,
+      slot);
+  g_bound = Bound{};
+  SyncBound(s);
+  Video::RetireLocked(std::move(set));
+  Video::RetireLocked(std::move(output));
+  Video::RetireLocked(std::move(readback));
+}
+
+void ReadMenuFirstDrawLocked(const Targets &targets) {
+  ReadMenuTargetLocked("menu first draw readback", g_menu_first_draw_read, targets);
+}
+
+void ReadMenuTextDrawLocked(const ShaderRecord *ps, const Targets &targets) {
+  if (!ps || ps->hash != 0x391A6DB8C681E086ull)
+    return;
+  ReadMenuTargetLocked("menu text draw readback", g_menu_text_draw_read, targets);
+}
+
+void LogMenuPathLocked(const DrawCall &call, const Geometry &geometry, const PipelineKey &key,
+                       const Targets &targets, const ShaderRecord *vs, const ShaderRecord *ps,
+                       const VertexDeclarationRecord *declaration, plume::RenderShader *host_vs,
+                       plume::RenderShader *host_ps, plume::RenderPipeline *pipeline) {
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow())
+    return;
+  static uint32_t logged = 0;
+  if (logged >= 16)
+    return;
+  ++logged;
+  const HostSurface *color = targets.color_count ? targets.colors[0] : nullptr;
+  const uint32_t inputs = declaration ? uint32_t(declaration->layout.input_elements.size()) : 0u;
+  const uint32_t stride0 =
+      declaration && declaration->layout.streams[0].used ? declaration->layout.streams[0].host_stride : 0u;
+  const int const_ps = host_ps && ((g_menu_const_ps && host_ps == g_menu_const_ps.get()) ||
+                                   (g_menu_interp_ps && host_ps == g_menu_interp_ps.get()))
+                           ? 1
+                           : 0;
+  RexSwitchBootLogf(
+      "menu draw path n=%u vs=%016llX ps=%016llX hostvs=%d hostps=%d constps=%d vsmod=%u psmod=%u "
+      "layout=%d inputs=%u stride0=%u topo=%u prim=%u indexed=%d count=%u pipe=%d bound=%d "
+      "fb=%d depth=%d depthfmt=%u colors=%u fmt=%u blend=%08X mask=%04X cull=%u samples=%u skip=%u trim=%X alphaf=%u "
+      "fs_query=0 reason=vulkan-no-occlusion solid_vs=present_vs solid_ps=present_ps solid_layout=utility "
+      "solid_topo=list solid_vb=0 solid_depth=0 solid_blend=copy",
+      logged, vs ? (unsigned long long)vs->hash : 0ull, ps ? (unsigned long long)ps->hash : 0ull, host_vs ? 1 : 0,
+      host_ps ? 1 : 0, const_ps, vs && vs->entry ? vs->entry->spirvSize : 0u,
+      ps && ps->entry ? ps->entry->spirvSize : 0u, declaration ? 1 : 0, inputs, stride0, u32(key.topology),
+      u32(call.primitive), geometry.indexed ? 1 : 0,
+      geometry.indexed ? geometry.index_count : geometry.vertex_count, pipeline ? 1 : 0,
+      g_bound.pipeline == pipeline ? 1 : 0, g_bound.framebuffer ? 1 : 0, targets.depth ? 1 : 0,
+      u32(key.depth_format), key.color_count, color ? u32(color->format) : 0u, key.blend_control[0], key.color_mask,
+      key.mode_control, key.samples, key.blend_skip, key.output_trim, key.alpha_func);
+}
+
+int DrawMenuSolidTargetLocked() {
+  HostSurface *surface = FindHostSurfaceLocked(0x44CE5710u);
+  return DrawMenuSolidLocked(surface) ? 1 : 0;
+}
+
+void NoteMenuDrawLocked(const GuestDevice &device) {
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow() || !device.valid())
+    return;
+  const u32 rt = device.U32(d3d::kDeviceOffsetRenderTargets);
+  g_menu_draw_rt = rt;
+  ++g_menu_draws_since_clear;
+  static bool atlas_logged = false;
+  if (atlas_logged)
+    return;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    if (!va)
+      continue;
+    const TextureFetch fetch = DeviceTextureFetch(device.dev(), r);
+    if (!fetch.IsTexture())
+      continue;
+    atlas_logged = true;
+    u32 bytes = 0, nonzero = 0, min_b = 0, max_b = 0;
+    int uploaded = 0;
+    const bool found = MenuTextureSampleLocked(va, fetch, &bytes, &nonzero, &min_b, &max_b, &uploaded);
+    u32 w = 0, h = 0, d = 0;
+    fetch.Size(w, h, d);
+    const HostTexture *host = FindHostTextureLocked(va);
+    const u32 swizzle = fetch.Swizzle();
+    RexSwitchBootLogf(
+        "menu tex content va=%08X slot=%u found=%d %ux%u fmt=%u tiled=%d uploaded=%d bytes=%u nonzero=%u min=%u "
+        "max=%u swz=%03X x=%u y=%u z=%u w=%u host=%d hostfmt=%u hostswz=%03X hostup=%d",
+        va, r, found ? 1 : 0, w, h, u32(fetch.Format()), fetch.Tiled() ? 1 : 0, uploaded, bytes, nonzero, min_b, max_b,
+        swizzle, swizzle & 7u, (swizzle >> 3) & 7u, (swizzle >> 6) & 7u, (swizzle >> 9) & 7u, host ? 1 : 0,
+        host ? u32(host->host_format) : 0u, host ? host->view_swizzle : 0u, host && host->uploaded ? 1 : 0);
+    return;
+  }
+}
+
+void NoteMenuClearAfterDrawsLocked(u32 rt, u32 flags, const float color[4]) {
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow())
+    return;
+  if (g_menu_draws_since_clear && rt && rt == g_menu_draw_rt) {
+    static uint32_t logged = 0;
+    if (logged < 16) {
+      ++logged;
+      RexSwitchBootLogf(
+          "menu clear after draws n=%u rt=%08X flags=%u color=%.3f,%.3f,%.3f,%.3f draws=%u", logged, rt, flags,
+          color ? color[0] : 0.0f, color ? color[1] : 0.0f, color ? color[2] : 0.0f, color ? color[3] : 0.0f,
+          g_menu_draws_since_clear);
+    }
+  }
+  if (rt && rt == g_menu_draw_rt)
+    g_menu_draws_since_clear = 0;
+}
+
+void LogMenuDrawLocked(const char *result, const GuestDevice &device, const DrawCall &call,
+                       const ShaderRecord *vs, const ShaderRecord *ps, const VertexDeclarationRecord *declaration,
+                       const u32 *shader_strides, const FloatConstants *vs_constants, int host_vs, int host_ps,
+                       int pipeline_ok, int screen_space, const FloatConstants *ps_constants = nullptr) {
+  static uint32_t logged[2] = {};
+  const int win = Tw2deMenuDiagWindow() ? 1 : 0;
+  if (!Tw2deMenuDiagArmed() || logged[win] >= 32)
+    return;
+  ++logged[win];
+  const u32 vte = device.valid() ? u32(device.dev().m_ControlPacket.VteControl) : 0;
+  float c0[4] = {}, c1[4] = {}, c2[4] = {}, c3[4] = {};
+  if (vs_constants) {
+    float *rows[4] = {c0, c1, c2, c3};
+    for (int r = 0; r < 4; ++r) {
+      const u8 *reg = vs_constants->Register(u32(r));
+      for (int i = 0; i < 4; ++i)
+        rows[r][i] = MenuGuestFloat(reg + i * 4, true);
+    }
+  }
+  float pos[3][4] = {};
+  u32 stride = 0, endian = 0, verts = 0, decl_type = 0;
+  if (vs && device.valid()) {
+    const StreamSource src = GetStreamSource(device, call, *vs, shader_strides, 0);
+    stride = src.stride;
+    endian = src.endian;
+    verts = src.vertex_count;
+    if (declaration && !declaration->elements.empty())
+      decl_type = u32(declaration->elements[0].Type);
+    if (src.data && src.stride >= 8) {
+      const u32 n = std::min(3u, src.vertex_count ? src.vertex_count : 3u);
+      for (u32 v = 0; v < n; ++v) {
+        const u8 *base = src.data + size_t(v) * src.stride;
+        for (u32 c = 0; c < 4 && c * 4 + 4 <= src.stride; ++c)
+          pos[v][c] = MenuGuestFloat(base + c * 4, src.endian == 2);
+      }
+    }
+  }
+  RexSwitchBootLogf(
+      "menu draw n=%u win=%s %s vs=%016llX ps=%016llX host_vs=%d host_ps=%d pipe=%d vte=%03X screen=%d "
+      "prim=%u count=%u stride=%u endian=%u verts=%u decl=%08X c0=%.4f,%.4f,%.4f,%.4f "
+      "v0=%.2f,%.2f,%.2f,%.2f v1=%.2f,%.2f,%.2f,%.2f v2=%.2f,%.2f,%.2f,%.2f",
+      logged[win], win ? "menu" : "title", result, vs ? (unsigned long long)vs->hash : 0ull,
+      ps ? (unsigned long long)ps->hash : 0ull, host_vs, host_ps, pipeline_ok, vte, screen_space,
+      u32(call.primitive), call.count, stride, endian, verts, decl_type, c0[0], c0[1], c0[2], c0[3], pos[0][0],
+      pos[0][1], pos[0][2], pos[0][3], pos[1][0], pos[1][1], pos[1][2], pos[1][3], pos[2][0], pos[2][1],
+      pos[2][2], pos[2][3]);
+  const u32 rt = device.valid() ? device.U32(d3d::kDeviceOffsetRenderTargets) : 0;
+  const HostSurface *rt_surface = rt ? GetHostSurfaceLocked(rt) : nullptr;
+  const u32 mask = device.valid() ? u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFF : 0;
+  u32 tex_mask = 0;
+  if (ps && ps->entry)
+    tex_mask = ps->entry->textureFetchMask;
+  else if (vs && vs->entry)
+    tex_mask = vs->entry->textureFetchMask;
+  u32 tex_va[4] = {};
+  u32 tex_w[4] = {};
+  u32 tex_h[4] = {};
+  u32 tex_n = 0;
+  if (device.valid()) {
+    for (u32 r = 0; r < d3d::kTextureFetchSlots && tex_n < 4; ++r) {
+      if (tex_mask && !(tex_mask & (1u << r)))
+        continue;
+      const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+      if (!va)
+        continue;
+      tex_va[tex_n] = va;
+      if (HostTexture *tex = FindHostTextureLocked(va)) {
+        tex_w[tex_n] = tex->width;
+        tex_h[tex_n] = tex->height;
+      } else if (HostSurface *surface = GetHostSurfaceLocked(va)) {
+        tex_w[tex_n] = surface->width;
+        tex_h[tex_n] = surface->height;
+      }
+      ++tex_n;
+      if (!tex_mask && tex_n == 3)
+        break;
+    }
+  }
+  RexSwitchBootLogf(
+      "menu draw state n=%u win=%s rt=%08X %ux%u mask=%04X texmask=%08X "
+      "tex0=%08X %ux%u tex1=%08X %ux%u tex2=%08X %ux%u tex3=%08X %ux%u "
+      "c1=%.4f,%.4f,%.4f,%.4f c2=%.4f,%.4f,%.4f,%.4f c3=%.4f,%.4f,%.4f,%.4f",
+      logged[win], win ? "menu" : "title", rt, rt_surface ? rt_surface->width : 0,
+      rt_surface ? rt_surface->height : 0, mask, tex_mask, tex_va[0], tex_w[0], tex_h[0], tex_va[1], tex_w[1],
+      tex_h[1], tex_va[2], tex_w[2], tex_h[2], tex_va[3], tex_w[3], tex_h[3], c1[0], c1[1], c1[2], c1[3], c2[0],
+      c2[1], c2[2], c2[3], c3[0], c3[1], c3[2], c3[3]);
+  if (!win || !device.valid())
+    return;
+  float c4[4] = {}, c5[4] = {}, c6[4] = {}, c7[4] = {};
+  float ps2[4] = {}, ps3[4] = {};
+  auto read_reg = [](const FloatConstants *constants, u32 r, float out[4]) {
+    if (!constants)
+      return;
+    const u8 *reg = constants->Register(r);
+    for (int i = 0; i < 4; ++i)
+      out[i] = MenuGuestFloat(reg + i * 4, true);
+  };
+  if (vs_constants) {
+    read_reg(vs_constants, 4, c4);
+    read_reg(vs_constants, 5, c5);
+    read_reg(vs_constants, 6, c6);
+    read_reg(vs_constants, 7, c7);
+  }
+  if (ps_constants) {
+    read_reg(ps_constants, 2, ps2);
+    read_reg(ps_constants, 3, ps3);
+  } else {
+    const auto &pf = device.dev().m_Constants.PixelShaderF;
+    for (int i = 0; i < 4; ++i) {
+      ps2[i] = float(pf[2][i]);
+      ps3[i] = float(pf[3][i]);
+    }
+  }
+  const u32 blend = u32(device.dev().m_ControlPacket.BlendControl0);
+  const u32 depth = u32(device.dev().m_ControlPacket.DepthControl);
+  const u32 color_control = u32(device.dev().m_ControlPacket.ColorControl);
+  RexSwitchBootLogf(
+      "menu draw extra n=%u win=menu c4=%.6f,%.6f,%.6f,%.6f c5=%.6f,%.6f,%.6f,%.6f "
+      "c6=%.6f,%.6f,%.6f,%.6f c7=%.6f,%.6f,%.6f,%.6f blend=%08X depth=%08X colorctl=%08X "
+      "ps2=%.6f,%.6f,%.6f,%.6f ps3=%.6f,%.6f,%.6f,%.6f",
+      logged[win], c4[0], c4[1], c4[2], c4[3], c5[0], c5[1], c5[2], c5[3], c6[0], c6[1], c6[2], c6[3], c7[0],
+      c7[1], c7[2], c7[3], blend, depth, color_control, ps2[0], ps2[1], ps2[2], ps2[3], ps3[0], ps3[1], ps3[2],
+      ps3[3]);
+
+  auto load_word = [](const u8 *p, u32 endian) -> u32 {
+    u32 raw = 0;
+    std::memcpy(&raw, p, 4);
+    switch (endian & 3) {
+    case 1:
+      return ((raw & 0x00FF00FFu) << 8) | ((raw >> 8) & 0x00FF00FFu);
+    case 2:
+      return (raw << 24) | ((raw << 8) & 0x00FF0000u) | ((raw >> 8) & 0x0000FF00u) | (raw >> 24);
+    case 3:
+      return (raw << 16) | (raw >> 16);
+    default:
+      return raw;
+    }
+  };
+  auto decode_bits = [](u32 word, u32 shift, u32 bits, const DeclType &type) -> float {
+    const u32 raw = bits == 32 ? word : (word >> shift) & ((1u << bits) - 1u);
+    if (type.is_signed) {
+      const int32_t value = bits == 32 ? int32_t(raw) : int32_t(raw << (32 - bits)) >> (32 - bits);
+      if (type.is_integer)
+        return float(value);
+      const float max_value = bits == 32 ? 2147483647.0f : float((1u << (bits - 1)) - 1u);
+      return std::max(float(value) / max_value, -1.0f);
+    }
+    if (type.is_integer)
+      return float(raw);
+    return float(raw) / (bits == 32 ? 4294967295.0f : float((1u << bits) - 1u));
+  };
+  auto decode_element = [&](const GuestVertexElement &element, const u8 *vertex, u32 vertex_stride, u32 endian,
+                            float out[4], u32 *raw_word) {
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    if (raw_word)
+      *raw_word = 0;
+    const DeclType type = DeclType::Decode(u32(element.Type));
+    const u32 offset = u16(element.Offset);
+    u32 bytes = 4;
+    if (type.format == 37)
+      bytes = 8;  // FLOAT2
+    else if (type.format == 57)
+      bytes = 12;  // FLOAT3
+    else if (type.format == 38)
+      bytes = 16;  // FLOAT4
+    if (!vertex || offset + bytes > vertex_stride)
+      return false;
+    const u8 *src = vertex + offset;
+    float comp[6] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+    if (type.format == 6) {  // 8_8_8_8
+      const u32 word = load_word(src, endian);
+      if (raw_word)
+        *raw_word = word;
+      for (u32 i = 0; i < 4; ++i)
+        comp[i] = decode_bits(word, i * 8, 8, type);
+    } else if (type.format == 25) {  // SHORT2
+      const u32 word = load_word(src, endian);
+      if (raw_word)
+        *raw_word = word;
+      comp[0] = decode_bits(word, 0, 16, type);
+      comp[1] = decode_bits(word, 16, 16, type);
+    } else if (type.format == 36 || type.format == 37 || type.format == 57 || type.format == 38) {
+      const u32 count = bytes / 4;
+      for (u32 i = 0; i < count; ++i) {
+        const u32 bits = load_word(src + i * 4, endian);
+        if (i == 0 && raw_word)
+          *raw_word = bits;
+        std::memcpy(&comp[i], &bits, 4);
+      }
+    } else {
+      return false;
+    }
+    for (u32 i = 0; i < 4; ++i) {
+      const u8 pick = type.swizzle[i] < 6 ? type.swizzle[i] : 4;
+      out[i] = comp[pick];
+    }
+    return true;
+  };
+
+  char decl_line[384];
+  int decl_used = std::snprintf(decl_line, sizeof(decl_line), "menu decl n=%u elems=%u", logged[win],
+                                declaration ? u32(declaration->elements.size()) : 0u);
+  if (declaration) {
+    for (u32 i = 0; i < declaration->elements.size() && decl_used > 0 && decl_used < int(sizeof(decl_line) - 48);
+         ++i) {
+      const GuestVertexElement &element = declaration->elements[i];
+      decl_used += std::snprintf(decl_line + decl_used, sizeof(decl_line) - size_t(decl_used),
+                                 " e%u=s%u,o%u,t%08X,u%u.%u", i, u32(u16(element.Stream)), u32(u16(element.Offset)),
+                                 u32(element.Type), u32(element.Usage), u32(element.UsageIndex));
+    }
+  }
+  RexSwitchBootLogf("%s", decl_line);
+
+  const StreamSource src = vs ? GetStreamSource(device, call, *vs, shader_strides, 0) : StreamSource{};
+  float decoded_pos[3][4] = {};
+  float uv[3][2] = {};
+  float col[3][4] = {};
+  u32 col_raw[3] = {};
+  int have_pos[3] = {};
+  int have_uv[3] = {};
+  int have_col[3] = {};
+  const u32 vert_n = std::min(3u, src.vertex_count ? src.vertex_count : 3u);
+  if (declaration && src.data && src.stride) {
+    for (u32 v = 0; v < vert_n; ++v) {
+      const u8 *vertex = src.data + size_t(v) * src.stride;
+      for (const GuestVertexElement &element : declaration->elements) {
+        if (u16(element.Stream) != 0)
+          continue;
+        float decoded[4] = {};
+        u32 raw = 0;
+        if (!decode_element(element, vertex, src.stride, src.endian, decoded, &raw))
+          continue;
+        if (element.Usage == 0 && element.UsageIndex == 0) {
+          std::memcpy(decoded_pos[v], decoded, sizeof(decoded));
+          have_pos[v] = 1;
+        } else if (element.Usage == 5 && element.UsageIndex == 0) {
+          uv[v][0] = decoded[0];
+          uv[v][1] = decoded[1];
+          have_uv[v] = 1;
+        } else if (element.Usage == 10 && element.UsageIndex == 0) {
+          std::memcpy(col[v], decoded, sizeof(decoded));
+          col_raw[v] = raw;
+          have_col[v] = 1;
+        }
+      }
+    }
+  }
+  auto chan = [](float value) -> u32 {
+    const float scaled = value * 255.0f + 0.5f;
+    if (scaled <= 0.0f)
+      return 0;
+    if (scaled >= 255.0f)
+      return 255;
+    return u32(scaled);
+  };
+  RexSwitchBootLogf(
+      "menu draw verts n=%u decl=%d stride=%u endian=%u "
+      "v0=%d,%.2f,%.2f uv=%d,%.4f,%.4f col=%d,%u,%u,%u,%u raw=%08X "
+      "v1=%d,%.2f,%.2f uv=%d,%.4f,%.4f col=%d,%u,%u,%u,%u raw=%08X "
+      "v2=%d,%.2f,%.2f uv=%d,%.4f,%.4f col=%d,%u,%u,%u,%u raw=%08X",
+      logged[win], declaration ? 1 : 0, src.stride, src.endian, have_pos[0], decoded_pos[0][0], decoded_pos[0][1],
+      have_uv[0], uv[0][0], uv[0][1], have_col[0], chan(col[0][0]), chan(col[0][1]), chan(col[0][2]),
+      chan(col[0][3]), col_raw[0], have_pos[1], decoded_pos[1][0], decoded_pos[1][1], have_uv[1], uv[1][0],
+      uv[1][1], have_col[1], chan(col[1][0]), chan(col[1][1]), chan(col[1][2]), chan(col[1][3]), col_raw[1],
+      have_pos[2], decoded_pos[2][0], decoded_pos[2][1], have_uv[2], uv[2][0], uv[2][1], have_col[2],
+      chan(col[2][0]), chan(col[2][1]), chan(col[2][2]), chan(col[2][3]), col_raw[2]);
+
+  const uint64_t vs_hash = vs ? vs->hash : 0;
+  float clip[3][2] = {};
+  if (vs_hash == 0x6A018778FDDB097Aull) {
+    for (u32 v = 0; v < 3; ++v) {
+      clip[v][0] = decoded_pos[v][0] * c4[0] + decoded_pos[v][1] * c4[1] + decoded_pos[v][2] * c4[2] +
+                   decoded_pos[v][3] * c4[3];
+      clip[v][1] = decoded_pos[v][0] * c5[0] + decoded_pos[v][1] * c5[1] + decoded_pos[v][2] * c5[2] +
+                   decoded_pos[v][3] * c5[3];
+    }
+  } else if (vs_constants) {
+    float mvp[4][4] = {};
+    for (u32 r = 0; r < 4; ++r) {
+      const u8 *reg = vs_constants->Register(r);
+      for (u32 i = 0; i < 4; ++i)
+        mvp[r][i] = MenuGuestFloat(reg + i * 4, true);
+    }
+    for (u32 v = 0; v < 3; ++v) {
+      clip[v][0] = decoded_pos[v][0] * mvp[0][0] + decoded_pos[v][1] * mvp[1][0] + decoded_pos[v][2] * mvp[2][0] +
+                   decoded_pos[v][3] * mvp[3][0];
+      clip[v][1] = decoded_pos[v][0] * mvp[0][1] + decoded_pos[v][1] * mvp[1][1] + decoded_pos[v][2] * mvp[2][1] +
+                   decoded_pos[v][3] * mvp[3][1];
+    }
+    if (vs_hash == 0x9A1FD859D95C39E7ull) {
+      for (u32 v = 0; v < 3; ++v) {
+        uv[v][0] = decoded_pos[v][3] * c4[3] + decoded_pos[v][2] * c4[2] + decoded_pos[v][0] * c4[0] +
+                   decoded_pos[v][1] * c4[1];
+        uv[v][1] = decoded_pos[v][3] * c5[3] + decoded_pos[v][2] * c5[2] + decoded_pos[v][0] * c5[0] +
+                   decoded_pos[v][1] * c5[1];
+        have_uv[v] = have_pos[v];
+      }
+    }
+  }
+  RexSwitchBootLogf("menu draw clip n=%u vs=%016llX v0=%.4f,%.4f v1=%.4f,%.4f v2=%.4f,%.4f", logged[win],
+                    (unsigned long long)vs_hash, clip[0][0], clip[0][1], clip[1][0], clip[1][1], clip[2][0],
+                    clip[2][1]);
+  if (win) {
+    g_menu_clip_n = logged[win];
+    g_menu_clip_vs = vs_hash;
+    for (u32 v = 0; v < 3; ++v) {
+      g_menu_clip_ndc[v][0] = clip[v][0];
+      g_menu_clip_ndc[v][1] = clip[v][1];
+    }
+    if (vs_hash != 0x6A018778FDDB097Aull && vs_constants) {
+      float mvpw[4] = {};
+      const u8 *reg = vs_constants->Register(3);
+      for (u32 i = 0; i < 4; ++i)
+        mvpw[i] = MenuGuestFloat(reg + i * 4, true);
+      for (u32 v = 0; v < 3; ++v) {
+        const float w = decoded_pos[v][0] * mvpw[0] + decoded_pos[v][1] * mvpw[1] + decoded_pos[v][2] * mvpw[2] +
+                        decoded_pos[v][3] * mvpw[3];
+        if (w > 1.0e-6f || w < -1.0e-6f) {
+          g_menu_clip_ndc[v][0] = clip[v][0] / w;
+          g_menu_clip_ndc[v][1] = clip[v][1] / w;
+        }
+      }
+    }
+  }
+
+  if (tex_n && tex_va[0]) {
+    u32 tex_slot = 0;
+    for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+      if (device.U32(d3d::kDeviceOffsetTextures + r * 4) == tex_va[0]) {
+        tex_slot = r;
+        break;
+      }
+    }
+    const TextureFetch fetch = DeviceTextureFetch(device.dev(), tex_slot);
+    const u32 swizzle = fetch.Swizzle();
+    char atlas[448];
+    int used = std::snprintf(atlas, sizeof(atlas),
+                             "menu atlas uv n=%u va=%08X fmt=%u tiled=%u addr=%u,%u swz=%03X wsel=%u", logged[win],
+                             tex_va[0], u32(fetch.Format()), fetch.Tiled() ? 1u : 0u, u32(fetch.Address(0)),
+                             u32(fetch.Address(1)), swizzle, (swizzle >> 9) & 7u);
+    for (u32 v = 0; v < 3 && used > 0 && used < int(sizeof(atlas) - 64); ++v) {
+      u32 x = 0, y = 0, texel = 0, near_max = 0;
+      const int ok = have_uv[v] && MenuAtlasTexelLocked(tex_va[0], fetch, uv[v][0], uv[v][1], &x, &y, &texel, &near_max);
+      used += std::snprintf(atlas + used, sizeof(atlas) - size_t(used), " v%u=%d,%.4f,%.4f,%u,%u,%u,%u", v, ok ? 1 : 0,
+                            uv[v][0], uv[v][1], x, y, texel, near_max);
+    }
+    RexSwitchBootLogf("%s", atlas);
+  }
+
+  const uint64_t ps_hash = ps ? ps->hash : 0;
+  if (ps_hash == 0x391A6DB8C681E086ull) {
+    float max_rgb = 0.0f;
+    float max_a = 0.0f;
+    u32 tex_max = 0;
+    for (u32 v = 0; v < 3; ++v) {
+      if (have_col[v]) {
+        const float r = col[v][0] * ps2[0] + ps3[0];
+        const float g = col[v][1] * ps2[1] + ps3[1];
+        const float b = col[v][2] * ps2[2] + ps3[2];
+        max_rgb = std::max(max_rgb, std::max(r, std::max(g, b)));
+        max_a = std::max(max_a, col[v][3] * ps2[3] + ps3[3]);
+      }
+    }
+    if (tex_n && tex_va[0]) {
+      u32 tex_slot = 0;
+      for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+        if (device.U32(d3d::kDeviceOffsetTextures + r * 4) == tex_va[0]) {
+          tex_slot = r;
+          break;
+        }
+      }
+      const TextureFetch fetch = DeviceTextureFetch(device.dev(), tex_slot);
+      for (u32 v = 0; v < 3; ++v) {
+        u32 x = 0, y = 0, texel = 0, near_max = 0;
+        if (have_uv[v] && MenuAtlasTexelLocked(tex_va[0], fetch, uv[v][0], uv[v][1], &x, &y, &texel, &near_max))
+          tex_max = std::max(tex_max, near_max);
+      }
+    }
+    const float out_a = max_a * (float(tex_max) / 255.0f);
+    const u32 nonzero = (max_rgb > 0.0f && out_a > 0.0f) ? 1u : 0u;
+    RexSwitchBootLogf(
+        "menu text ps n=%u ps=%016llX rgb=%.4f a=%.4f texmax=%u mask=%04X rt=%08X nonzero=%u", logged[win],
+        (unsigned long long)ps_hash, max_rgb, out_a, tex_max,
+        u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFF, device.U32(d3d::kDeviceOffsetRenderTargets), nonzero);
+    ++g_menu_text_draws;
+    g_menu_text_mask = u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFF;
+    g_menu_text_rt = device.U32(d3d::kDeviceOffsetRenderTargets);
+    if (nonzero) {
+      g_menu_text_ps_nonzero = 1;
+      g_menu_text_ps_rgb = std::max(g_menu_text_ps_rgb, max_rgb);
+      g_menu_text_ps_a = std::max(g_menu_text_ps_a, out_a);
+    }
+  }
+}
+
+// Later menu draws write the faint selection bars. The first-32 logger stops
+// before those draws. This line keeps the original shaders and records pixel
+// shader, texture, vertex colour, constants, and the divided pixel box.
+uint32_t LogMenuCompareLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
+                          const ShaderRecord *ps, const VertexDeclarationRecord *declaration,
+                          const u32 *shader_strides, const FloatConstants *vs_constants,
+                          const FloatConstants *ps_constants, plume::RenderShader *host_ps, u32 blend) {
+  // Returns the compare-log index when this draw should be read back, else 0.
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow() || !device.valid())
+    return 0;
+  const u32 rt = device.U32(d3d::kDeviceOffsetRenderTargets);
+  if (rt != 0x44CE5710u)
+    return 0;
+
+  static uint32_t logged = 0;
+  static uint32_t baseline = 0;
+  static uint32_t seen_a = 0;
+  static uint32_t a_left = 0;
+  static uint32_t a_windows = 0;
+  const uint32_t aseq = Tw2deMenuASeq();
+  if (aseq != seen_a) {
+    seen_a = aseq;
+    if (a_windows < 8) {
+      ++a_windows;
+      a_left = 48;
+      RexSwitchBootLogf("menu cmp a n=%u aseq=%u", a_windows, aseq);
+    }
+  }
+
+  auto load_word = [](const u8 *p, u32 endian) -> u32 {
+    u32 raw = 0;
+    std::memcpy(&raw, p, 4);
+    switch (endian & 3) {
+    case 1:
+      return ((raw & 0x00FF00FFu) << 8) | ((raw >> 8) & 0x00FF00FFu);
+    case 2:
+      return (raw << 24) | ((raw << 8) & 0x00FF0000u) | ((raw >> 8) & 0x0000FF00u) | (raw >> 24);
+    case 3:
+      return (raw << 16) | (raw >> 16);
+    default:
+      return raw;
+    }
+  };
+  auto decode_bits = [](u32 word, u32 shift, u32 bits, const DeclType &type) -> float {
+    const u32 raw = bits == 32 ? word : (word >> shift) & ((1u << bits) - 1u);
+    if (type.is_signed) {
+      const int32_t value = bits == 32 ? int32_t(raw) : int32_t(raw << (32 - bits)) >> (32 - bits);
+      if (type.is_integer)
+        return float(value);
+      const float max_value = bits == 32 ? 2147483647.0f : float((1u << (bits - 1)) - 1u);
+      return std::max(float(value) / max_value, -1.0f);
+    }
+    if (type.is_integer)
+      return float(raw);
+    return float(raw) / (bits == 32 ? 4294967295.0f : float((1u << bits) - 1u));
+  };
+  auto decode_element = [&](const GuestVertexElement &element, const u8 *vertex, u32 vertex_stride, u32 endian,
+                            float out[4], u32 *raw_word) {
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    if (raw_word)
+      *raw_word = 0;
+    const DeclType type = DeclType::Decode(u32(element.Type));
+    const u32 offset = u16(element.Offset);
+    u32 bytes = 4;
+    if (type.format == 37)
+      bytes = 8;
+    else if (type.format == 57)
+      bytes = 12;
+    else if (type.format == 38)
+      bytes = 16;
+    if (!vertex || offset + bytes > vertex_stride)
+      return false;
+    const u8 *src = vertex + offset;
+    float comp[6] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+    if (type.format == 6) {
+      const u32 word = load_word(src, endian);
+      if (raw_word)
+        *raw_word = word;
+      for (u32 i = 0; i < 4; ++i)
+        comp[i] = decode_bits(word, i * 8, 8, type);
+    } else if (type.format == 25) {
+      const u32 word = load_word(src, endian);
+      if (raw_word)
+        *raw_word = word;
+      comp[0] = decode_bits(word, 0, 16, type);
+      comp[1] = decode_bits(word, 16, 16, type);
+    } else if (type.format == 36 || type.format == 37 || type.format == 57 || type.format == 38) {
+      const u32 count = bytes / 4;
+      for (u32 i = 0; i < count; ++i) {
+        const u32 bits = load_word(src + i * 4, endian);
+        if (i == 0 && raw_word)
+          *raw_word = bits;
+        std::memcpy(&comp[i], &bits, 4);
+      }
+    } else {
+      return false;
+    }
+    for (u32 i = 0; i < 4; ++i) {
+      const u8 pick = type.swizzle[i] < 6 ? type.swizzle[i] : 4;
+      out[i] = comp[pick];
+    }
+    return true;
+  };
+
+  const StreamSource src = vs ? GetStreamSource(device, call, *vs, shader_strides, 0) : StreamSource{};
+  float pos[4][4] = {};
+  float col[4][4] = {};
+  u32 raw0[4] = {};
+  int have_pos[4] = {};
+  int have_col[4] = {};
+  u32 col_fmt = 0;
+  const u32 vert_n = std::min(4u, src.vertex_count ? src.vertex_count : 4u);
+  if (declaration && src.data && src.stride) {
+    for (u32 v = 0; v < vert_n; ++v) {
+      const u8 *vertex = src.data + size_t(v) * src.stride;
+      for (const GuestVertexElement &element : declaration->elements) {
+        if (u16(element.Stream) != 0)
+          continue;
+        float decoded[4] = {};
+        u32 raw = 0;
+        if (!decode_element(element, vertex, src.stride, src.endian, decoded, &raw))
+          continue;
+        if (element.Usage == 0 && element.UsageIndex == 0) {
+          std::memcpy(pos[v], decoded, sizeof(decoded));
+          have_pos[v] = 1;
+          raw0[v] = raw;
+        } else if (element.Usage == 10 && element.UsageIndex == 0) {
+          std::memcpy(col[v], decoded, sizeof(decoded));
+          have_col[v] = 1;
+          col_fmt = DeclType::Decode(u32(element.Type)).format;
+        }
+      }
+    }
+  }
+
+  float c4[4] = {}, c5[4] = {};
+  if (vs_constants) {
+    const u8 *r4 = vs_constants->Register(4);
+    const u8 *r5 = vs_constants->Register(5);
+    for (int i = 0; i < 4; ++i) {
+      c4[i] = MenuGuestFloat(r4 + i * 4, true);
+      c5[i] = MenuGuestFloat(r5 + i * 4, true);
+    }
+  }
+  const uint64_t vs_hash = vs ? vs->hash : 0;
+  float clip[4][3] = {};
+  if (vs_hash == 0x6A018778FDDB097Aull) {
+    for (u32 v = 0; v < vert_n; ++v) {
+      clip[v][0] = pos[v][0] * c4[0] + pos[v][1] * c4[1] + pos[v][2] * c4[2] + pos[v][3] * c4[3];
+      clip[v][1] = pos[v][0] * c5[0] + pos[v][1] * c5[1] + pos[v][2] * c5[2] + pos[v][3] * c5[3];
+      clip[v][2] = 1.0f;
+    }
+  } else if (vs_constants) {
+    float mvp[4][4] = {};
+    for (u32 r = 0; r < 4; ++r) {
+      const u8 *reg = vs_constants->Register(r);
+      for (u32 i = 0; i < 4; ++i)
+        mvp[r][i] = MenuGuestFloat(reg + i * 4, true);
+    }
+    for (u32 v = 0; v < vert_n; ++v) {
+      clip[v][0] = pos[v][0] * mvp[0][0] + pos[v][1] * mvp[1][0] + pos[v][2] * mvp[2][0] + pos[v][3] * mvp[3][0];
+      clip[v][1] = pos[v][0] * mvp[0][1] + pos[v][1] * mvp[1][1] + pos[v][2] * mvp[2][1] + pos[v][3] * mvp[3][1];
+      clip[v][2] = pos[v][0] * mvp[3][0] + pos[v][1] * mvp[3][1] + pos[v][2] * mvp[3][2] + pos[v][3] * mvp[3][3];
+    }
+  }
+  float ndc[4][2] = {};
+  for (u32 v = 0; v < vert_n; ++v) {
+    ndc[v][0] = clip[v][0];
+    ndc[v][1] = clip[v][1];
+    const float w = clip[v][2];
+    if (vs_hash != 0x6A018778FDDB097Aull && (w > 1.0e-6f || w < -1.0e-6f)) {
+      ndc[v][0] = clip[v][0] / w;
+      ndc[v][1] = clip[v][1] / w;
+    }
+  }
+  const plume::RenderViewport &host_vp = g_bound.viewport;
+  float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+  int have_box = 0;
+  if (g_bound.viewport_set && vert_n) {
+    min_x = max_x = host_vp.x + (ndc[0][0] * 0.5f + 0.5f) * host_vp.width;
+    min_y = max_y = host_vp.y + (ndc[0][1] * 0.5f + 0.5f) * host_vp.height;
+    have_box = have_pos[0];
+    for (u32 v = 0; v < vert_n; ++v) {
+      if (!have_pos[v])
+        continue;
+      const float px = host_vp.x + (ndc[v][0] * 0.5f + 0.5f) * host_vp.width;
+      const float py = host_vp.y + (ndc[v][1] * 0.5f + 0.5f) * host_vp.height;
+      min_x = std::min(min_x, px);
+      min_y = std::min(min_y, py);
+      max_x = std::max(max_x, px);
+      max_y = std::max(max_y, py);
+      have_box = 1;
+    }
+  }
+  auto overlaps = [&](float l, float t, float r, float b) {
+    return have_box && max_x >= l && min_x <= r && max_y >= t && min_y <= b;
+  };
+  const int label = overlaps(80.0f, 380.0f, 270.0f, 450.0f) || overlaps(520.0f, 520.0f, 760.0f, 600.0f) ? 1 : 0;
+  const int centre = overlaps(600.0f, 330.0f, 730.0f, 400.0f) ? 1 : 0;
+
+  const bool want = baseline < 36 || a_left > 0 || label;
+  if (!want || logged >= 320)
+    return 0;
+  if (baseline < 36)
+    ++baseline;
+  if (a_left)
+    --a_left;
+  ++logged;
+
+  float ps2[4] = {}, ps3[4] = {};
+  if (ps_constants) {
+    const u8 *r2 = ps_constants->Register(2);
+    const u8 *r3 = ps_constants->Register(3);
+    for (int i = 0; i < 4; ++i) {
+      ps2[i] = MenuGuestFloat(r2 + i * 4, true);
+      ps3[i] = MenuGuestFloat(r3 + i * 4, true);
+    }
+  } else {
+    const auto &pf = device.dev().m_Constants.PixelShaderF;
+    for (int i = 0; i < 4; ++i) {
+      ps2[i] = float(pf[2][i]);
+      ps3[i] = float(pf[3][i]);
+    }
+  }
+  auto chan = [](float value) -> u32 {
+    const float scaled = value * 255.0f + 0.5f;
+    if (scaled <= 0.0f)
+      return 0;
+    if (scaled >= 255.0f)
+      return 255;
+    return u32(scaled);
+  };
+  u32 tex_va = 0, tex_w = 0, tex_h = 0, tex_fmt = 0, swizzle = 0;
+  u32 tex_mask = 0;
+  if (ps && ps->entry)
+    tex_mask = ps->entry->textureFetchMask;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    if (tex_mask && !(tex_mask & (1u << r)))
+      continue;
+    const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+    if (!va)
+      continue;
+    tex_va = va;
+    const TextureFetch fetch = DeviceTextureFetch(device.dev(), r);
+    tex_fmt = u32(fetch.Format());
+    swizzle = fetch.Swizzle();
+    if (HostTexture *tex = FindHostTextureLocked(va)) {
+      tex_w = tex->width;
+      tex_h = tex->height;
+    } else if (HostSurface *surface = GetHostSurfaceLocked(va)) {
+      tex_w = surface->width;
+      tex_h = surface->height;
+    }
+    break;
+  }
+  const uint64_t ps_hash = ps ? ps->hash : 0;
+  const int interp = host_ps && g_menu_interp_ps && host_ps == g_menu_interp_ps.get() ? 1 : 0;
+  const float est_r = have_col[0] ? col[0][0] * ps2[0] + ps3[0] : 0.0f;
+  const float est_g = have_col[0] ? col[0][1] * ps2[1] + ps3[1] : 0.0f;
+  const float est_b = have_col[0] ? col[0][2] * ps2[2] + ps3[2] : 0.0f;
+  const u32 mask = u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFF;
+  RexSwitchBootLogf(
+      "menu cmp n=%u aseq=%u since=%u vs=%016llX ps=%016llX interp=%d blend=%08X mask=%04X "
+      "tex=%08X %ux%u fmt=%u swz=%03X colf=%u col=%d,%u,%u,%u,%u raw=%08X,%08X "
+      "ps2=%.4f,%.4f,%.4f,%.4f ps3=%.4f,%.4f,%.4f,%.4f est=%.3f,%.3f,%.3f "
+      "w=%.3f,%.3f,%.3f ndc=%.4f,%.4f box=%.1f,%.1f-%.1f,%.1f label=%d centre=%d count=%u",
+      logged, aseq, g_menu_draws_since_clear, (unsigned long long)vs_hash, (unsigned long long)ps_hash, interp, blend,
+      mask, tex_va, tex_w, tex_h, tex_fmt, swizzle, col_fmt, have_col[0], chan(col[0][0]), chan(col[0][1]),
+      chan(col[0][2]), chan(col[0][3]), raw0[0], raw0[1], ps2[0], ps2[1], ps2[2], ps2[3], ps3[0], ps3[1], ps3[2],
+      ps3[3], est_r, est_g, est_b, clip[0][2], clip[1][2], clip[2][2], ndc[0][0], ndc[0][1], min_x, min_y, max_x,
+      max_y, label, centre, call.count);
+  if (ps_hash == 0x391A6DB8C681E086ull)
+    ++g_menu_text_draws;
+  return (aseq > 0 || label) ? logged : 0;
+}
+
+void ReadMenuCompareReadbackLocked(const Targets &targets, uint32_t draw_n) {
+  if (!Tw2deMenuDiagArmed() || !Tw2deMenuDiagWindow())
+    return;
+  static uint32_t samples = 0;
+  if (samples >= 28)
+    return;
+  ++samples;
+  auto &s = State();
+  HostSurface *surface = FindHostSurfaceLocked(0x44CE5710u);
+  const HostSurface *bound = targets.color_count ? targets.colors[0] : nullptr;
+  if (!surface || surface->depth || !surface->texture || !s.target_readback_pipeline ||
+      !s.target_readback_layout || !s.texture_set || !Video::EnsureCommandListLocked()) {
+    RexSwitchBootLogf("menu cmp readback n=%u failed va=44CE5710 found=%d", draw_n, surface ? 1 : 0);
+    return;
+  }
+  const uint32_t width = surface->width;
+  const uint32_t height = surface->height;
+  const uint32_t slot = SurfaceSampleSlotLocked(surface);
+  if (slot == kInvalidDescriptor || !width || !height) {
+    RexSwitchBootLogf("menu cmp readback n=%u failed va=44CE5710 reason=slot", draw_n);
+    return;
+  }
+  const uint64_t bytes = uint64_t(width) * height * 4;
+  std::unique_ptr<plume::RenderBuffer> output =
+      s.device->createBuffer(plume::RenderBufferDesc::DefaultBuffer(bytes, StorageBufferFlags()));
+  std::unique_ptr<plume::RenderBuffer> readback =
+      s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(bytes));
+  std::unique_ptr<plume::RenderDescriptorSet> set = detail::CreateTargetReadbackSet(s);
+  if (!output || !readback || !set) {
+    RexSwitchBootLogf("menu cmp readback n=%u failed va=44CE5710 reason=buffer", draw_n);
+    return;
+  }
+  set->setBuffer(0, output.get());
+  const plume::RenderTextureLayout before = surface->layout;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  plume::RenderCommandList *cmd = s.command_list;
+  const plume::RenderTextureBarrier read(surface->texture.get(), plume::RenderTextureLayout::SHADER_READ);
+  const plume::RenderBufferBarrier write(output.get(), plume::RenderBufferAccess::WRITE);
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE, &write, 1, &read, 1);
+  cmd->setComputePipelineLayout(s.target_readback_layout.get());
+  cmd->setPipeline(s.target_readback_pipeline.get());
+  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(set.get(), 1);
+  TargetReadbackPush push{};
+  push.texture_index = slot;
+  push.width = width;
+  push.height = height;
+  push.scale_numerator = surface->scale.Numerator();
+  push.scale_denominator = surface->scale.Denominator();
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch((width + 7) / 8, (height + 7) / 8, 1);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderBufferBarrier(output.get(), plume::RenderBufferAccess::READ));
+  cmd->copyBufferRegion(plume::RenderBufferReference(readback.get()), plume::RenderBufferReference(output.get()),
+                        bytes);
+  detail::SubmitAndWaitLocked(s);
+  if (Video::EnsureCommandListLocked())
+    TransitionSurfaceLocked(surface, before == plume::RenderTextureLayout::UNKNOWN
+                                         ? plume::RenderTextureLayout::COLOR_WRITE
+                                         : before);
+  uint32_t nonzero = 0, max_r = 0, max_g = 0, max_b = 0;
+  int32_t min_x = int32_t(width), min_y = int32_t(height), max_x = -1, max_y = -1;
+  int mapped = 0;
+  if (const auto *words = static_cast<const uint32_t *>(readback->map())) {
+    mapped = 1;
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        const uint32_t word = words[size_t(y) * width + x];
+        const uint32_t r = (word >> 8) & 255u;
+        const uint32_t g = (word >> 16) & 255u;
+        const uint32_t b = (word >> 24) & 255u;
+        max_r = std::max(max_r, r);
+        max_g = std::max(max_g, g);
+        max_b = std::max(max_b, b);
+        if (r | g | b) {
+          ++nonzero;
+          min_x = std::min(min_x, int32_t(x));
+          min_y = std::min(min_y, int32_t(y));
+          max_x = std::max(max_x, int32_t(x));
+          max_y = std::max(max_y, int32_t(y));
+        }
+      }
+    }
+    readback->unmap();
+  }
+  RexSwitchBootLogf(
+      "menu cmp readback n=%u sample=%u va=44CE5710 bound=%d mapped=%d nonzero=%u max=%u,%u,%u any=%d "
+      "bbox=%d,%d-%d,%d slot=%u",
+      draw_n, samples, bound && bound == surface ? 1 : 0, mapped, nonzero, max_r, max_g, max_b, nonzero ? 1 : 0,
+      nonzero ? min_x : -1, nonzero ? min_y : -1, nonzero ? max_x : -1, nonzero ? max_y : -1, slot);
+  g_bound = Bound{};
+  SyncBound(s);
+  Video::RetireLocked(std::move(set));
+  Video::RetireLocked(std::move(output));
+  Video::RetireLocked(std::move(readback));
+}
+#endif
+
+#if defined(__SWITCH2__)
+static bool DrawStateLockedImpl(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay);
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+  const Switch2EarlyExportResult previous = g_switch2_early_export;
+  g_switch2_early_export = {};
+  const bool result = DrawStateLockedImpl(device_state, call, replay);
+  if (g_switch2_early_export.id) {
+    switch2diag::Note(fmt::format("early memory export result id={} draw_returned={} reached_preparation={} prepared={}",
+                                  g_switch2_early_export.id, result, g_switch2_early_export.reached_preparation,
+                                  g_switch2_early_export.prepared));
+  }
+  g_switch2_early_export = previous;
+  return result;
+}
+static bool DrawStateLockedImpl(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+#else
+bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+#endif
   {  // TW2 (2026-11-12, tw2de_skip_inert_draws)
     static const bool skip_inert = REXCVAR_GET(tw2de_skip_inert_draws);
     if (skip_inert && g_tw2_open_queries <= 0) {
@@ -9364,6 +11585,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       }
     }
   }
+#if defined(__SWITCH2__)
+  if (!g_switch2_capture.pending.empty())
+    g_repeat.armed = false;
+#endif
   if (g_repeat.armed) {  // TW2 (2026-11-13, tw2de_repeat_draw_fast)
     RepeatDraw &r = g_repeat;
     const ChainHint &hint = g_chain_hint;
@@ -9391,6 +11616,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       ++g_trace_draws;
       g_tw2de_draws.fetch_add(1, std::memory_order_relaxed);
       Video::NoteDrawLocked();
+#if defined(__SWITCH__)
+      {
+        const GuestDevice repeat_device(device_state);
+        NoteMenuDrawLocked(repeat_device);
+        LogMenuDrawLocked("repeat-accept", repeat_device, call, nullptr, nullptr, nullptr, nullptr, &vs_constants,
+                          1, 1, 1, -1);
+      }
+#endif
       if (r.indexed)
         r.cmd->drawIndexedInstanced(r.count, r.instances, 0, 0, 0);
       else
@@ -9426,6 +11659,16 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         if (ChainClassesOn())  // (diagnostic: tw2de_diag_chain_classes)
           ChainClassesNote(device_state, call, replay, 2);
         MeshRepeatReport();
+#if defined(__SWITCH__)
+        {
+          const GuestDevice mesh_device(device_state);
+          const FloatConstants mesh_vs = DrawFloatConstants(device_state, replay, false);
+          if (taken)
+            NoteMenuDrawLocked(mesh_device);
+          LogMenuDrawLocked(taken ? "mesh-accept" : "mesh-reject", mesh_device, call, g_mesh_repeat.vs,
+                            g_mesh_repeat.ps_found, g_mesh_repeat.declaration, nullptr, &mesh_vs, 1, 1, taken, -1);
+        }
+#endif
         return taken == 1;
       }
       if (taken == 2) {
@@ -9455,6 +11698,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // neither, FrameDumpFlushLocked and its probe return at once (the probe clears an already null target).
   if (g_dump.probe_target || !g_dump.pending.empty())
     FrameDumpFlushLocked();  // tw2de: the previous draw's textures, read back before this draw records anything
+#if defined(__SWITCH2__)
+  if (!g_switch2_capture.pending.empty())
+    Switch2CaptureFlushLocked();
+#endif
   ++g_trace_draws;
   guest_gpu::NewDrawLocked();  // tw2de (2026-10-30): the GPU's L2 invalidated once a draw at most, before its guest reads
   g_tw2de_draws.fetch_add(1, std::memory_order_relaxed);
@@ -9462,6 +11709,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const GuestDevice device(device_state);
   if (!device.valid())
     return false;
+#if defined(__SWITCH__)
+  NoteMenuDrawLocked(device);
+#endif
 
   const u32 vs_va = device.U32(d3d::kDeviceOffsetVertexShader);
   auto *vs = rtw::Timed(rtw::kDrawLookup, [&] { return FindShaderLocked(vs_va, RecordKind::VertexShader); });
@@ -9538,6 +11788,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (declaration)
     __builtin_prefetch(declaration);
   if (!vs || !declaration) {
+#if defined(__SWITCH2__)
+    if ((ps || vs) && RexSwitch2DiagnosticsEnabled()) {
+      const FloatConstants dropped_vs = DrawFloatConstants(device_state, replay, false);
+      const FloatConstants dropped_ps = DrawFloatConstants(device_state, replay, true);
+      MemExportStream dropped[kMaxMemExportStreams];
+      u32 dropped_count = 0;
+      if (vs)
+        GatherMemExportStreams(vs->entry, dropped_vs, dropped, dropped_count);
+      if (ps)
+        GatherMemExportStreams(ps->entry, dropped_ps, dropped, dropped_count);
+      g_switch2_early_export.id = Switch2LogEarlyExportLocked(call, vs, ps, dropped_vs, dropped_ps, dropped,
+                                                              dropped_count, "missing-shader-or-declaration");
+    }
+#endif
+#if defined(__SWITCH__)
+    LogMenuDrawLocked("drop-shader-or-decl", device, call, vs, ps, declaration, shader_strides, nullptr, 0, 0, 0,
+                      -1);
+#endif
     g_tw2de_draws_dropped.fetch_add(1, std::memory_order_relaxed);
     static uint32_t logged = 0;
     if (LogLimited(logged, 16)) {
@@ -9560,6 +11828,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   GatherMemExportStreams(vs->entry, vs_constants, exports, export_count);
   if (ps)
     GatherMemExportStreams(ps->entry, ps_constants, exports, export_count);
+#if defined(__SWITCH2__)
+  g_switch2_early_export.id =
+      Switch2LogEarlyExportLocked(call, vs, ps, vs_constants, ps_constants, exports, export_count, "gathered");
+#endif
   // tw2de (diagnostic): every memexport destination once, and the draw's shape.
   for (u32 i = 0; REXCVAR_GET(tw2de_diag_log) && i < export_count; ++i) {
     static std::unordered_set<uint64_t> seen;
@@ -9627,8 +11899,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   plume::RenderShader *host_vs = rtw::Timed(rtw::kHostShader, [&] { return GetHostShader(vs); });
   plume::RenderShader *host_ps = ps ? rtw::Timed(rtw::kHostShader, [&] { return GetHostShader(ps); }) : nullptr;
   rtw_seg.Mark(1);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
-  if (!host_vs || (ps && !host_ps))
+  if (!host_vs || (ps && !host_ps)) {
+#if defined(__SWITCH__)
+    LogMenuDrawLocked("reject-host-shader", device, call, vs, ps, declaration, shader_strides, &vs_constants,
+                      host_vs ? 1 : 0, host_ps ? 1 : 0, 0, -1);
+#endif
     return false;  // missing from the shader cache (captured for the next build)
+  }
 
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous chain draw's targets when the device's target words (bytes
   // 12440-12459 in N&B, 12816-12835 in SA2) did not change, no target was built, retired or rebound since (the surface epoch), and the targets'
@@ -10087,6 +12364,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   g_handover_targets = nullptr;
   rtw_seg.Mark(6);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
   FrameDumpDrawLocked(device, call, vs, ps, targets, texture_mask);  // tw2de (tw2de_frame_dump)
+#if defined(__SWITCH2__)
+  Switch2CaptureDrawLocked(device, vs, ps, declaration, texture_mask);
+#endif
 
   const d3d::Device &dev = device.dev();
   const u8 *bools = reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderB[0]);
@@ -10210,9 +12490,23 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // an older slot's window, whose other pages are a frame old (the game may have written them since: the minimap).
   u32 export_offsets[kMaxMemExportStreams] = {};
   if (export_count &&!PrepareMemExportLocked(s, exports, export_count, sc, export_offsets)) {
+#if defined(__SWITCH2__)
+    g_switch2_early_export.reached_preparation = true;
+    Switch2CaptureExportDrawLocked(device, call, vs, ps, shader_strides, declaration, geometry, vs_constants, exports,
+                                   export_count, false);
+#endif
     export_count = 0;
     std::memset(sc.memexport_streams, 0, sizeof(sc.memexport_streams));
   }
+#if defined(__SWITCH2__)
+  if (export_count)
+    g_switch2_early_export.reached_preparation = true;
+  if (export_count)
+    g_switch2_early_export.prepared = true;
+  if (export_count)
+    Switch2CaptureExportDrawLocked(device, call, vs, ps, shader_strides, declaration, geometry, vs_constants, exports,
+                                   export_count, true);
+#endif
   // tw2de (2026-10-27): the game's copy kernel as a buffer copy (CopyKernelAsCopyLocked); the draw is done then.
   if (export_count)  // tw2de (2026-10-27, tw2de_diag_watch)
     LogCopyKernelLocked(device, call, *vs, shader_strides, *declaration, geometry, vs_constants, exports, export_count);
@@ -10230,6 +12524,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     FrameDumpStreamsLocked(device, *declaration, gpu_streams, vs_constants, vs->entry ? vs->entry->floatConstants : kAll);
     FrameDumpPixelConstantsLocked(ps, ps_constants);  // tw2de (2026-10-31)
   }  // tw2de (2026-10-28, tw2de_frame_dump)
+#if defined(__SWITCH2__)
+  Switch2CaptureGeometryLocked(device, call, vs, ps, shader_strides, declaration, geometry, vs_constants, ps_constants,
+                               gpu_streams, sc, targets, viewport.screen_space, texture_mask, export_count);
+#endif
 
   const u32 fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
                          rtw::Timed(rtw::kDescribeFetch, [&] {
@@ -10575,6 +12873,29 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       LogUpscaleOnce(UpscaleFilter(), ps_constants);
     }
   }
+#if defined(__SWITCH__)
+  // Original menu pixel shaders stay bound. The faint selection bars were
+  // written after the earlier interpolator replacement window.
+  g_menu_interp_ps_bound = false;
+  if (false && Tw2deMenuDiagArmed() && Tw2deMenuDiagWindow() && ps && ps->hash == 0x391A6DB8C681E086ull) {
+    static uint32_t interp_draws = 0;
+    if (interp_draws < 8) {
+      if (plume::RenderShader *interp = MenuInterpPixelShaderLocked()) {
+        ++interp_draws;
+        host_ps = interp;
+        key.pixel_shader = &kMenuInterpPsKey;
+        key.reserved |= kMenuInterpPsReserved;
+        reused = false;
+        g_pipeline_reuse.seq = 0;
+        g_menu_interp_ps_bound = true;
+        if (reuse_on)
+          reuse.key = key;
+        RexSwitchBootLogf("menu text interp ps n=%u vs=%016llX ps=%016llX reserved=%X", interp_draws,
+                          vs ? (unsigned long long)vs->hash : 0ull, (unsigned long long)ps->hash, key.reserved);
+      }
+    }
+  }
+#endif
   // tw2de (2026-10-20, from sa2-nx, tw2de_renut_chain_reuse): the previous draw's pipeline for its key again when no lookup was made
   // since and no prebuilt pipeline came in (PipelineLookupsLocked): GetPipelineLocked would answer the same.
   PipelineReuse &preuse = g_pipeline_reuse;  // tw2de (2026-12-19, from mf2_nx): at file scope (tw2de_mesh_repeat_fast reads it)
@@ -10667,8 +12988,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         g_motion_target.wanted = false;  // other binds (clears, resolves) bind as usual
         g_motion_target.second_output = false;
         return bound;
-      }))
+      })) {
+#if defined(__SWITCH__)
+    LogMenuDrawLocked(pipeline ? "reject-bind" : "reject-pipeline", device, call, vs, ps, declaration,
+                      shader_strides, &vs_constants, 1, ps ? 1 : 0, pipeline ? 1 : 0, -1);
+#endif
     return false;
+  }
   // tw2de (2026-11-10, tw2de_early_upscale): a scene draw as motion_write's (not blended, depth written) marks
   // the frame's scene target, as BindMotionTargetsLocked does with motion vectors.
   if (g_early_scene_candidate && key.color_count && (key.blend_control[0] & 0x1FFF1FFF) == 0x00010001 &&
@@ -10682,6 +13008,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
   EdramCarryLocked(targets);  // tw2de (2026-10-31)
+#if defined(__SWITCH2__)
+  {
+    static const int32_t diag = REXCVAR_GET(tw2de_diag_gbuffer);
+    static uint64_t cleared = UINT64_MAX;
+    if ((diag & 1) && targets.color_count == 2 && targets.depth &&
+        (key.depth_control & 6u) == 6u && cleared != TextureFrameLocked()) {
+      cleared = TextureFrameLocked();
+      static const float magenta[4] = {1, 0, 1, 0};
+      ClearTargets(targets, 3, plume::RenderRect(0, 0, int32_t(targets.colors[0]->width),
+                                                int32_t(targets.colors[0]->height)), magenta, 0, 0);
+      BindTargets(targets);
+      g_bound = {};
+    }
+  }
+#endif
   rtw_seg.Mark(11);  // TW2 (2026-11-12, diagnostic: [rtwork] draw segments)
   HalfDepthNoteLocked(ps, targets, key);  // TW2 (2026-11-12)
   plume::RenderCommandList *cmd = s.command_list;
@@ -11026,6 +13367,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   }
 #endif
+#if defined(__SWITCH__)
+  LogMenuDrawLocked("accept", device, call, vs, ps, declaration, shader_strides, &vs_constants, 1, ps ? 1 : 0, 1,
+                    viewport.screen_space ? 1 : 0, &ps_constants);
+#endif
   if (geometry.indexed) {
     SetIndexBuffer(cmd, geometry.index_view);
     // tw2de: instanced for a tessellation grid (tw2de_gpu_tess_grid); 1 for every other indexed draw.
@@ -11033,6 +13378,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   } else {
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
   }
+#if defined(__SWITCH__)
+  LogMenuPipeLocked(key, pipeline, targets, cmd, vs, ps, host_vs, host_ps);
+  LogMenuRasterLocked(viewport, targets, vs, ps);
+  LogMenuPathLocked(call, geometry, key, targets, vs, ps, declaration, host_vs, host_ps, pipeline);
+  // Pixel box uses the bound viewport, so this runs before a readback clears it.
+  const uint32_t cmp = LogMenuCompareLocked(device, call, vs, ps, declaration, shader_strides, &vs_constants,
+                                            &ps_constants, host_ps, key.blend_control[0]);
+  ReadMenuFirstDrawLocked(targets);
+  ReadMenuTextDrawLocked(ps, targets);
+  if (cmp)
+    ReadMenuCompareReadbackLocked(targets, cmp);
+#endif
   if (export_count) {
     g_watch.vs = vs->hash;  // tw2de (2026-10-27, tw2de_diag_watch)
     g_watch.ps = ps ? ps->hash : 0;
@@ -11588,6 +13945,233 @@ double g_completion_ms_sum = 0.0, g_completion_longest_ms = 0.0;
 auto g_completion_last_log = std::chrono::steady_clock::now();
 uint64_t g_completion_merged_pages = 0, g_completion_merged_windows = 0;
 
+#if defined(__SWITCH2__)
+struct Switch2ExportSnapshot {
+  bool active = false;
+  bool scan = false;
+  u32 base = 0, size = 0;
+  std::string reason;
+  std::vector<u8> seed, result, before, seed_valid;
+};
+Switch2ExportSnapshot g_switch2_export_snapshot;
+u32 g_switch2_export_dumps[3] = {};  // menu, gameplay, bones
+std::chrono::steady_clock::time_point g_switch2_export_last_scan{};
+std::chrono::steady_clock::time_point g_switch2_export_last_dump{};
+bool g_switch2_export_scanned = false;
+bool g_switch2_export_gameplay_scanned = false;
+
+void Switch2ExportBeforeCopy(Completion &completion, const PendingExport &p) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  auto &snap = g_switch2_export_snapshot;
+  snap = {};
+  auto &c = g_switch2_capture;
+  auto &diag = switch2diag::S();
+  const auto now = std::chrono::steady_clock::now();
+  const bool periodic = !g_switch2_export_scanned || now - g_switch2_export_last_scan >= std::chrono::seconds(2) ||
+                        (diag.gameplay && !g_switch2_export_gameplay_scanned);
+  snap.scan = periodic;
+
+  // Find the seed of a byte range within the window.
+  auto seed_at = [&](u32 at, u32 &available) -> const u8 * {
+    for (const ExportSeedPiece &piece : g_export_seeds[completion.slot]) {
+      if (piece.window == p.offset && at >= piece.at && at < piece.at + piece.size) {
+        available = piece.at + piece.size - at;
+        const u8 *seed = piece.cpu + (at - piece.at);
+        if (piece.gpu)
+          armDCacheFlush(const_cast<u8 *>(seed), std::min<u32>(available, 4096u));
+        return seed;
+      }
+    }
+    available = 0;
+    return nullptr;
+  };
+
+  const u8 *result = completion.data + p.offset;
+  u32 changed_pages = 0;
+  u32 first_changed = UINT32_MAX;
+  if (periodic) {
+    for (const CopyJob &j : g_copy_jobs) {
+      const u32 at = u32(j.guest - completion.guest);
+      if (at >= p.size)
+        continue;
+      u32 available = 0;
+      const u8 *seed = j.seed;
+      if (seed && j.seed_gpu)
+        armDCacheFlush(const_cast<u8 *>(seed), j.len);
+      if (!seed)
+        seed = seed_at(at, available);
+      if (!seed || std::memcmp(j.result, seed, j.len) != 0) {
+        ++changed_pages;
+        switch2diag::MarkExported(p.base + at, j.len);
+        if (first_changed == UINT32_MAX)
+          first_changed = at;
+      }
+    }
+  }
+
+  // Bone ranges are checked on every completion; only the overlapping pages are read.
+  std::vector<switch2diag::Bone> bones;
+  {
+    std::lock_guard lock(diag.mutex);
+    bones = diag.bones;
+  }
+  u32 bone_at = UINT32_MAX;
+  for (const auto &b : bones) {
+    if (!switch2diag::Overlap(p.base, p.size, b.base, b.size))
+      continue;
+    const u32 lo = std::max(p.base, b.base) - p.base;
+    const u32 hi = u32(std::min<uint64_t>(uint64_t(p.base) + p.size, uint64_t(b.base) + b.size)) - p.base;
+    u32 changed = 0;
+    for (u32 at = lo; at < hi;) {
+      const u32 n = std::min<u32>(4096u - (at & 4095u), hi - at);
+      u32 available = 0;
+      const u8 *seed = seed_at(at, available);
+      if (seed) {
+        const u32 m = std::min(n, available);
+        if (std::memcmp(result + at, seed, m) != 0)
+          ++changed;
+        at += m;
+      } else {
+        at += n;
+      }
+    }
+    static u32 logs = 0;
+    if ((changed || periodic) && logs < 80) {
+      ++logs;
+      RGPU_INFO("[renut] bone trace memory export result frame={} slot={} window={:08X}+{:X} bone={:08X} "
+                "changed_pages={} result_nonzero={}",
+                TextureFrameLocked(), completion.slot, p.base, p.size, b.base, changed,
+                switch2diag::AnyNonzero(result + lo, hi - lo));
+    }
+    if (changed && bone_at == UINT32_MAX)
+      bone_at = lo;
+  }
+
+  if (periodic) {
+    static u32 logs = 0;
+    if (logs < 120) {
+      ++logs;
+      Switch2CaptureDir();
+      switch2diag::Note(fmt::format(
+          "memory export completion frame={} slot={} window={:08X}+{:X} jobs={} changed_pages={} first_changed={:08X} "
+          "shader={} gameplay={}",
+          TextureFrameLocked(), completion.slot, p.base, p.size, g_copy_jobs.size(), changed_pages,
+          first_changed == UINT32_MAX ? 0u : p.base + first_changed, p.shader, diag.gameplay));
+    }
+  }
+
+  int bucket = diag.gameplay ? 1 : 0;
+  u32 start = UINT32_MAX, size = 0;
+  std::string reason;
+  if (bone_at != UINT32_MAX && g_switch2_export_dumps[2] < 2) {
+    bucket = 2;
+    start = bone_at;
+    size = std::min<u32>(512u * 1024u, p.size - start);
+    reason = "bone range";
+  } else if (periodic) {
+    const u32 limit = diag.gameplay ? 5u : 3u;
+    if (g_switch2_export_dumps[bucket] < limit) {
+      // Prefer the most recent copy into this window, especially a 512 KB one.
+      for (auto it = c.copies.rbegin(); it != c.copies.rend(); ++it) {
+        if (it->dst >= p.base && uint64_t(it->dst) < uint64_t(p.base) + p.size) {
+          if (start == UINT32_MAX || it->size == 512u * 1024u) {
+            start = it->dst - p.base;
+            size = std::min<u32>({it->size, 512u * 1024u, p.size - start});
+            reason = fmt::format("copy kernel from {:08X} frame {}", it->src, it->frame);
+          }
+          if (it->size == 512u * 1024u)
+            break;
+        }
+      }
+      // Alternate with other export kernels so the capture is not only copies.
+      if (first_changed != UINT32_MAX && (start == UINT32_MAX || (g_switch2_export_dumps[bucket] & 1u))) {
+        start = first_changed;
+        size = std::min<u32>(256u * 1024u, p.size - start);
+        reason = "changed export pages";
+      }
+      if (start == UINT32_MAX && g_switch2_export_dumps[bucket] == 0) {
+        start = 0;
+        size = std::min<u32>(64u * 1024u, p.size);
+        reason = "export window without detected changes";
+      }
+    }
+  }
+  if (start == UINT32_MAX || !size)
+    return;
+  if (bucket != 2 && g_switch2_export_dumps[bucket] > 0 &&
+      now - g_switch2_export_last_dump < std::chrono::seconds(1))
+    return;
+
+  snap.active = true;
+  snap.base = p.base + start;
+  snap.size = size;
+  snap.reason = reason;
+  snap.seed.assign(size, 0);
+  snap.seed_valid.assign(size, 0);
+  snap.result.assign(result + start, result + start + size);
+  snap.before.assign(completion.guest + start, completion.guest + start + size);
+  for (u32 at = 0; at < size;) {
+    u32 available = 0;
+    const u8 *seed = seed_at(start + at, available);
+    const u32 n = std::min<u32>(4096u - ((start + at) & 4095u), size - at);
+    const u32 m = seed ? std::min(n, available) : n;
+    if (seed) {
+      std::memcpy(snap.seed.data() + at, seed, m);
+      std::memset(snap.seed_valid.data() + at, 1, m);
+    }
+    at += m;
+  }
+  ++g_switch2_export_dumps[bucket];
+  g_switch2_export_last_dump = now;
+}
+
+void Switch2ExportAfterCopy(Completion &completion, const PendingExport &p) {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  auto &snap = g_switch2_export_snapshot;
+  if (snap.active) {
+    const u32 index = g_switch2_export_dumps[0] + g_switch2_export_dumps[1] + g_switch2_export_dumps[2];
+    const auto dir = std::filesystem::path(Switch2CaptureDir()) / fmt::format("export_{}", index);
+    const u8 *after = completion.guest + (snap.base - p.base);
+    const std::string head = fmt::format("RNRAW1 physical {:08X} size {} window {:08X}+{:X} frame {} reason {}",
+                                         snap.base, snap.size, p.base, p.size, TextureFrameLocked(), snap.reason);
+    switch2diag::Write(dir / "seed.bin", head, snap.seed.data(), snap.size);
+    switch2diag::Write(dir / "gpu_result.bin", head, snap.result.data(), snap.size);
+    switch2diag::Write(dir / "guest_before.bin", head, snap.before.data(), snap.size);
+    switch2diag::Write(dir / "guest_after.bin", head, after, snap.size);
+    uint64_t gpu_changed = 0, after_diff_result = 0, missing_seed = 0;
+    for (u32 i = 0; i < snap.size; ++i) {
+      if (snap.seed_valid[i])
+        gpu_changed += snap.result[i] != snap.seed[i];
+      else
+        ++missing_seed;
+      after_diff_result += after[i] != snap.result[i];
+    }
+    switch2diag::Note(fmt::format(
+        "export {} physical={:08X} size={} reason={} seed_nonzero={} result_nonzero={} gpu_changed={} "
+        "after_differs_from_result={} missing_seed={}",
+        index, snap.base, snap.size, snap.reason, switch2diag::Nonzero(snap.seed.data(), snap.size),
+        switch2diag::Nonzero(snap.result.data(), snap.size), gpu_changed, after_diff_result, missing_seed));
+  }
+  snap.active = false;
+}
+
+void Switch2ExportCompletionDone() {
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+  auto &snap = g_switch2_export_snapshot;
+  if (snap.scan) {
+    g_switch2_export_scanned = true;
+    g_switch2_export_last_scan = std::chrono::steady_clock::now();
+    if (switch2diag::S().gameplay)
+      g_switch2_export_gameplay_scanned = true;
+  }
+  snap = {};
+}
+
+#endif
+
 // The current window's pages (g_copy_jobs), as CompleteMemExportsLocked collected them before.
 void BuildCompletionJobsLocked(Completion &c, const PendingExport &p) {
   const std::vector<ExportSeedPiece> &seeds = g_export_seeds[c.slot];
@@ -11770,6 +14354,9 @@ void FinishCompletionWindowLocked(Completion &c, const PendingExport &p) {
 
 // Every window done: the logs, and the slot's exports no longer pending.
 void FinishCompletionLocked(Completion &c, const char *why) {
+#if defined(__SWITCH2__)
+  Switch2ExportCompletionDone();
+#endif
   const u32 slot = u32(c.slot);
   SlotExports &exports = g_exports[slot];
   if (g_completion_merged_pages) {
@@ -11859,6 +14446,9 @@ bool StepCompletionLocked(size_t budget, bool idle, const char *why) {
         continue;
       }
       BuildCompletionJobsLocked(c, p);
+#if defined(__SWITCH2__)
+      Switch2ExportBeforeCopy(c, p);
+#endif
       c.jobs_built = true;
       c.next_job = 0;
       c.window_merged = 0;
@@ -11872,6 +14462,9 @@ bool StepCompletionLocked(size_t budget, bool idle, const char *why) {
       if (c.next_job < g_copy_jobs.size())
         break;
     }
+#if defined(__SWITCH2__)
+    Switch2ExportAfterCopy(c, p);
+#endif
     FinishCompletionWindowLocked(c, p);
     ++c.window;
     c.jobs_built = false;
@@ -14233,6 +16826,10 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   const plume::RenderRect clear_rect = ClampRect(&r, targets.width, targets.height);
   if (clear_rect.right <= clear_rect.left || clear_rect.bottom <= clear_rect.top)
     return;
+#if defined(__SWITCH__)
+  NoteMenuClearAfterDrawsLocked(targets.color_count && targets.colors[0] ? targets.colors[0]->guest_va : 0, flags,
+                                color);
+#endif
   ClearTargets(targets, flags, clear_rect, color, depth, stencil);
 }
 
@@ -14458,6 +17055,15 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
+#if defined(__SWITCH__)
+  if (Tw2deMenuDiagArmed() && Tw2deMenuDiagWindow() && Tw2deMenuTextDraws() && surface && !surface->depth &&
+      source_va == 0x44CE5710u) {
+    RexSwitchBootLogf("menu resolve cmd src=%08X dest=%08X cmd=%d gen=%llu draw_gen=%llu samecmd=%d list_draws=%u",
+                      source_va, dest_texture_va, s.command_list ? 1 : 0, (unsigned long long)s.list_generation,
+                      (unsigned long long)g_menu_draw_gen,
+                      s.command_list && s.command_list == g_menu_draw_cmd ? 1 : 0, s.list_draws);
+  }
+#endif
   // gpu_profile: by the surface resolved (tw2de 2026-10-25; was one "resolves" for all).
   static const uint32_t kProfileLabel = gpu_profile::Label("resolves");
   gpu_profile::Mark(s, surface ? ResolveProfileLabel(surface, (dest_texture_va ? 1u : 0u) | ((flags & 0x300) ? 2u : 0u))
@@ -14754,9 +17360,20 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
           cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
                                     &rect);
-        } else if (IsDeko3D() && tw2de::renut_gpu::DrawResolvesOn() && z == 0 &&
+        } else if (z == 0 &&
+                   ((IsDeko3D() && tw2de::renut_gpu::DrawResolvesOn()) || IsVulkan()) &&
                    DrawResolveCopy(surface, dest, rect, host_x, host_y, -1, slice)) {
           // tw2de (2026-10-18): drawn, not copied (deko3d).
+          // Switch 2 Vulkan: image-to-image copies have not produced a visible
+          // frame. Scan-out of a drawn host texture has. Draw the resolve.
+#if defined(__SWITCH__)
+          static bool logged_drawn_resolve = false;
+          if (!logged_drawn_resolve) {
+            logged_drawn_resolve = true;
+            RexSwitchBootLog("colour resolve drawn");
+            RGPU_INFO("[renut] colour resolve drawn");
+          }
+#endif
         } else {
           // tw2de (2026-11-12, diagnostic with tw2de_diag_barriers): which resolves take the copy engine (a Full
           // barrier before and after), once per kind.
@@ -14781,6 +17398,29 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         }
         if (!colour_handed)
           TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+#if defined(__SWITCH__)
+        if (fits && !surface->depth && surface->samples == plume::RenderSampleCount::COUNT_1)
+          g_switch_resolved_from[dest_texture_va] = {source_va, surface->generation};
+#endif
+#if defined(__SWITCH__)
+        {
+          static uint32_t resolve_logs = 0;
+          if (resolve_logs < 8 && surface->width >= 640 && surface->height >= 360
+#if defined(__SWITCH2__)
+              && RexSwitch2DiagnosticsEnabled()
+#endif
+          ) {
+            ++resolve_logs;
+            RexSwitchBootLogf(
+                "colour resolve %u src=%08X %ux%u dest=%08X slot=%u handed=%d fmt=%u srcfmt=%u",
+                resolve_logs, source_va, surface->width, surface->height, dest_texture_va, dest->slot,
+                colour_handed ? 1 : 0, u32(dest->host_format), u32(surface->format));
+            RGPU_INFO("[renut] colour resolve {} src={:08X} {}x{} dest={:08X} slot={} handed={} fmt={} srcfmt={}",
+                      resolve_logs, source_va, surface->width, surface->height, dest_texture_va, dest->slot,
+                      colour_handed ? 1 : 0, u32(dest->host_format), u32(surface->format));
+          }
+        }
+#endif
         if (dest->extra_levels) {
           UpdateResolveMipsLocked(dest, dest_rect);
           // The draw path binds its own layout, pipeline and viewport again.
@@ -14792,6 +17432,20 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
     }
   }
 
+#if defined(__SWITCH__)
+  if (Tw2deMenuDiagArmed() && Tw2deMenuDiagWindow() && surface && !surface->depth && surface->width == 1280 &&
+      surface->height == 720) {
+    static uint32_t resolve_logged = 0;
+    if (resolve_logged < 8) {
+      ++resolve_logged;
+      RexSwitchBootLogf("menu resolve n=%u src=%08X dest=%08X flags=%X clear_after=%d draws_since_clear=%u",
+                        resolve_logged, source_va, dest_texture_va, flags, (flags & 0x100) ? 1 : 0,
+                        g_menu_draws_since_clear);
+    }
+    if (source_va == g_menu_draw_rt)
+      g_menu_draws_since_clear = 0;
+  }
+#endif
   // Resolve-and-clear.
   if ((flags & 0x300) && surface) {
     Targets t;
@@ -15162,6 +17816,17 @@ PresentImage FrontBufferImageLocked(u32 texture_va) {
                                 g_scaler_source[3]);
 }
 
+u32 SwitchResolvedFromVaLocked(u32 texture_va) {
+#if defined(__SWITCH__)
+  const auto found = g_switch_resolved_from.find(texture_va);
+  if (found != g_switch_resolved_from.end())
+    return found->second.surface_va;
+#else
+  (void)texture_va;
+#endif
+  return 0;
+}
+
 PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2) {
   g_scaler_source[0] = x1;
   g_scaler_source[1] = y1;
@@ -15174,6 +17839,30 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   image.texture = texture->texture.get();
   image.layout = &texture->layout;
   image.descriptor = texture->slot;
+#if defined(__SWITCH__)
+  HostSurface *shown_surface = nullptr;
+  if (const auto found = g_switch_resolved_from.find(texture_va); found != g_switch_resolved_from.end()) {
+    HostSurface *surface = SurfaceByGenerationLocked(found->second.generation);
+    if (surface && surface->texture && !surface->depth &&
+        surface->samples == plume::RenderSampleCount::COUNT_1) {
+      const uint32_t slot = SurfaceSampleSlotLocked(surface);
+      if (slot != kInvalidDescriptor) {
+        image.texture = surface->texture.get();
+        image.layout = &surface->layout;
+        image.descriptor = slot;
+        shown_surface = surface;
+        static bool logged_surface = false;
+        if (!logged_surface) {
+          logged_surface = true;
+          RexSwitchBootLogf("present diag surface dest=%08X src=%08X slot=%u %ux%u", texture_va,
+                            found->second.surface_va, slot, surface->width, surface->height);
+          RGPU_INFO("[renut] present diag surface dest={:08X} src={:08X} slot={} {}x{}", texture_va,
+                    found->second.surface_va, slot, surface->width, surface->height);
+        }
+      }
+    }
+  }
+#endif
   // TW2 (2026-11-13, tw2de_colour_handover): a front buffer whose resolve was left in its target's image is shown
   // from that image, through a view with the texture's own mapping (tw2de_colour_handover_present); if it cannot be,
   // the resolve is drawn into the texture first.
@@ -15200,6 +17889,12 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   }
   image.width = texture->alloc_width;
   image.height = texture->alloc_height;
+#if defined(__SWITCH__)
+  if (shown_surface) {
+    image.width = shown_surface->scale.Size(shown_surface->width);
+    image.height = shown_surface->scale.Size(shown_surface->height);
+  }
+#endif
   // tw2de (2026-11-07, dynamic resolution): a front buffer resolved from a dynamic-resolution target (a 1280x720
   // scene's frame without its copy into the output's targets: menus) shows its drawn part.
   const float fill = texture->scale.drs ? DrsFillOfCode(texture->drs_code) : 1.0f;
@@ -15208,6 +17903,12 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   };
   image.source_width = drawn(texture->width);
   image.source_height = drawn(texture->height);
+#if defined(__SWITCH__)
+  if (shown_surface) {
+    image.source_width = shown_surface->width;
+    image.source_height = shown_surface->height;
+  }
+#endif
   // tw2de: the scaler's source rect (Swap), when it is a part of the texture from its corner.
   if (x1 == 0 && y1 == 0 && x2 > 0 && y2 > 0 && u32(x2) <= texture->width && u32(y2) <= texture->height) {
     image.source_width = drawn(u32(x2));

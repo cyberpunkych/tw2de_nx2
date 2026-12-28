@@ -13,6 +13,7 @@
  * note and no more reports of that kind.
  */
 
+#include <rex/system/guest_fold.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -120,7 +121,7 @@ static bool Read32(const uint8_t* base, uint32_t a, uint32_t& out) {
     return false;
   size_t length = 4;
   rex::memory::PageAccess access;
-  void* p = const_cast<uint8_t*>(base + a);
+  void* p = const_cast<uint8_t*>(rex::memory::GuestHookPtr(base, a));
   if (!rex::memory::QueryProtect(p, length, access) ||
       (static_cast<int>(access) & static_cast<int>(rex::memory::PageAccess::kReadOnly)) == 0)
     return false;

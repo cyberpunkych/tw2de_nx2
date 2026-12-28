@@ -2,6 +2,7 @@
 //   "native": tw2de's own native renderer (app/src/me), the default and the exact reference;
 //   "renut":  Renut's Direct3D-level renderer (github.com/masterspike52/reNut, imported by tools/renut_gpu_import.py
 //             into app/src/renut_engine/gpu), which runs N&B's Direct3D natively through plume: no PM4, no EDRAM tiles.
+// Switch 2 presents only through Renut's Vulkan path. A native default with no GPU plugin leaves the screen black.
 // Every hook of either renderer is always linked; each runs its renderer's code only when that renderer is chosen and
 // the game's original function otherwise. At the addresses both hook (tw2de_shared_hooks.h) tw2de's hook calls
 // Renut's side, renut_native_sub_X, when Renut's renderer is chosen.

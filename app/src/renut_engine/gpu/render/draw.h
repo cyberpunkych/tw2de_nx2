@@ -68,6 +68,11 @@ struct DrawCall {
 // Also before the command list is submitted.
 void FlushVertexFillsLocked();
 
+#if defined(__SWITCH__)
+// Diagnostic only: one solid magenta draw into render target 44CE5710.
+int DrawMenuSolidTargetLocked();
+#endif
+
 // The float constants of a replayed draw: the groups of four registers its
 // command buffer had set by the draw (m_Pending bit 63 - group) are in the
 // draw's snapshot, the rest are the running device's.
@@ -166,6 +171,8 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
 // tw2de: x1..y2 the Swap's scaler source rect (all 0: the whole texture); without them, the last Swap's.
 PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 y2);
 PresentImage FrontBufferImageLocked(u32 texture_va);
+// Colour surface last resolved into this front texture, or 0. Caller holds State().mutex.
+u32 SwitchResolvedFromVaLocked(u32 texture_va);
 // tw2de (2026-10-19): the texture at that address holds what a resolve wrote (not a new, uninitialised image).
 bool FrontBufferWrittenLocked(u32 texture_va);
 

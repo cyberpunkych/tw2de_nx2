@@ -57,9 +57,12 @@ namespace plume {
     // process's unused memory (the system's figures).
     extern "C" char *fake_heap_end; // libnx: the heap's end (sbrk grows towards it)
     // tw2de (2026-11-05): newlib's malloc bins (devkitA64 libc.a mallocr.c; the third word is the top chunk) and lock.
+    // Switch 2 / libounce does not export __malloc_av_; reading it would pull newlib mallocr and redefine _malloc_r.
+#if !defined(__SWITCH2__)
     extern "C" void *__malloc_av_[];
     extern "C" void __malloc_lock(struct _reent *);
     extern "C" void __malloc_unlock(struct _reent *);
+#endif
     // tw2de (2026-11-05): the heap's room without mallinfo, for the logs made while the game runs. mallinfo takes the
     // malloc lock and walks every free chunk (newlib's __malloc_update_mallinfo; 13-20 ms with the game's heap): the
     // "memory block" line of the first 24 blocks of 8 MB or more (the upload ring's chunks, the stream buffers) cost the
@@ -68,12 +71,16 @@ namespace plume {
     // newlib's top chunk (__malloc_av_[2], its size word masked, what mallinfo calls keepcost) and what sbrk can still
     // give; free chunks inside the heap are not counted.
     static void memoryFiguresQuick(uint64_t &heapRoom, uint64_t &processFree) {
+#if defined(__SWITCH2__)
+        heapRoom = heapGetFreeSize();
+#else
         __malloc_lock(_REENT);
         const size_t *top = static_cast<const size_t *>(__malloc_av_[2]);
         const size_t keepcost = top ? top[1] & ~size_t(3) : 0;
         __malloc_unlock(_REENT);
         char *brk = static_cast<char *>(sbrk(0));
         heapRoom = uint64_t(keepcost) + (fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0);
+#endif
         uint64_t total = 0, used = 0;
         svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
         svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -81,10 +88,15 @@ namespace plume {
     }
 
     static void memoryFigures(uint64_t &heapFree, uint64_t &processFree) {
+#if defined(__SWITCH2__)
+        // heap.h: mallinfo and sbrk do not describe libounce's mimalloc heap.
+        heapFree = heapGetFreeSize();
+#else
         // Free chunks inside what malloc has taken, and what sbrk can still give.
         struct mallinfo mi = mallinfo();
         char *brk = static_cast<char *>(sbrk(0));
         heapFree = uint64_t(mi.fordblks) + (fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0);
+#endif
         uint64_t total = 0, used = 0;
         svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
         svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);

@@ -113,6 +113,23 @@ REXCVAR_DEFINE_BOOL(tw2de_diag_fsr3_frames, false, "Game/Diagnostics",
 #include "host_shaders/fsr3_shading_change_cs.deko3d.h"
 #include "host_shaders/fsr3_shading_change_pyramid_cs.deko3d.h"
 #include "host_shaders/fsr3_view_cs.deko3d.h"
+#if defined(__SWITCH2__)
+#include "host_shaders/fsr3_accumulate_cs.spirv.h"
+#include "host_shaders/fsr3_accumulate_li_bil_cs.spirv.h"
+#include "host_shaders/fsr3_accumulate_sharp_cs.spirv.h"
+#include "host_shaders/fsr3_accumulate_li_bil_sharp_cs.spirv.h"
+#include "host_shaders/fsr3_rcas_cs.spirv.h"
+#include "host_shaders/fsr3_rcas_adapt_cs.spirv.h"
+#include "host_shaders/fsr3_clear_cs.spirv.h"
+#include "host_shaders/fsr3_clear_uint_cs.spirv.h"
+#include "host_shaders/fsr3_clear_buffer_cs.spirv.h"
+#include "host_shaders/fsr3_luma_instability_cs.spirv.h"
+#include "host_shaders/fsr3_prepare_inputs_cs.spirv.h"
+#include "host_shaders/fsr3_prepare_reactivity_cs.spirv.h"
+#include "host_shaders/fsr3_shading_change_cs.spirv.h"
+#include "host_shaders/fsr3_shading_change_pyramid_cs.spirv.h"
+#include "host_shaders/fsr3_view_cs.spirv.h"
+#endif
 #include "renut_engine/gpu/render/fsr3_bindings.h"
 
 namespace renut::gpu {

@@ -105,6 +105,13 @@ std::unique_ptr<plume::RenderShader> CreateHostShader(plume::RenderDevice *devic
   ::renut::gpu::HostShaderBlob {                                                   \
     g_##stem##_spirv, sizeof(g_##stem##_spirv), g_##stem##_dxil, sizeof(g_##stem##_dxil) \
   }
+#elif defined(__SWITCH2__)
+// Switch 2 boots OunceVK. The deko3d blob stays for the backend that is still compiled in.
+#define RENUT_HOST_SHADER(stem)                                                    \
+  ::renut::gpu::HostShaderBlob {                                                   \
+    reinterpret_cast<const uint8_t *>(g_##stem##_spirv), sizeof(g_##stem##_spirv), \
+    nullptr, 0, g_##stem##_deko3d, sizeof(g_##stem##_deko3d) \
+  }
 #elif defined(PLUME_DEKO3D)
 // tw2de: "host_shaders/<stem>.deko3d.h" only for the deko3d back end (2026-10-23: the GLSL, compiled on the
 // console; no SPIR-V in the Switch build).

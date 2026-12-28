@@ -243,6 +243,30 @@ void ShaderBoolSpecMask(const ShaderCacheEntry &entry, uint32_t mask[8]) {
 #endif
   if (!IsVulkan() || entry.spirvSize == 0)
     return;
+#if defined(RENUT_SHADER_STORE)
+  {
+    const renut::nxs::StoredShader *stored = renut::nxs::ShaderStore::Get().Find(entry.hash);
+    std::string blob;
+    if (!stored || !renut::nxs::ShaderStore::Get().ReadGlsl(*stored, blob) || blob.size() < 20)
+      return;
+    const auto *words = reinterpret_cast<const uint32_t *>(blob.data());
+    if (words[0] != 0x07230203u)
+      return;
+    const size_t count = blob.size() / 4;
+    for (size_t i = 5; i < count;) {
+      const uint32_t length = words[i] >> 16, opcode = words[i] & 0xFFFF;
+      if (length == 0)
+        break;
+      if (opcode == 71 && length >= 4 && i + 3 < count && words[i + 2] == 1) {
+        const uint32_t id = words[i + 3];
+        if (id >= 1000 && id < 1256)
+          mask[(id - 1000) / 32] |= 1u << ((id - 1000) % 32);
+      }
+      i += length;
+    }
+    return;
+  }
+#endif
   const uint8_t *cache = Decompress(g_spirv, g_compressedSpirvCache, g_spirvCacheCompressedSize,
                                     g_spirvCacheDecompressedSize, "SPIR-V");
   if (!cache)
@@ -280,6 +304,19 @@ std::unique_ptr<plume::RenderShader> CreateCachedShader(plume::RenderDevice *dev
 #endif
 
   if (IsVulkan()) {
+#if defined(RENUT_SHADER_STORE)
+    // Switch 2 stores the translated shader as SPIR-V, not as a smol-v cache.
+    const renut::nxs::StoredShader *stored = renut::nxs::ShaderStore::Get().Find(entry.hash);
+    std::string blob;
+    if (!stored || !renut::nxs::ShaderStore::Get().ReadGlsl(*stored, blob) || blob.size() < 20)
+      return nullptr;
+    const auto *words = reinterpret_cast<const uint32_t *>(blob.data());
+    if (words[0] != 0x07230203u) {
+      RGPU_ERROR("Shader {:016X} is not SPIR-V", entry.hash);
+      return nullptr;
+    }
+    return device->createShader(blob.data(), blob.size(), "main", plume::RenderShaderFormat::SPIRV);
+#endif
     const uint8_t *cache = Decompress(g_spirv, g_compressedSpirvCache, g_spirvCacheCompressedSize,
                                       g_spirvCacheDecompressedSize, "SPIR-V");
     if (!cache || entry.spirvSize == 0)

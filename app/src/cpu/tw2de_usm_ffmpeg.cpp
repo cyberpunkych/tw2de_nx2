@@ -25,16 +25,24 @@
 #include <rex/hook.h>
 #include <rex/logging.h>
 #include <rex/ppc/func.h>
+#include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
+#include <rex/system/switch2_copy_trace.h>
+#if defined(__SWITCH__)
+#include <rex/switch_boot_log.h>
+#include "renut_engine/gpu/guest/guest_memory.h"
+#endif
 
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern "C" {
@@ -72,20 +80,32 @@ constexpr uint32_t kDecLastMb = 5204;
 constexpr uint32_t kDecMbCount = 5216;
 constexpr uint32_t kDecSliceErrors = 5408;
 
+// Guest addresses fold onto one Switch 2 arena. Generated code uses REX_RAW_ADDR,
+// which folds. These helpers must fold too: movie planes and bitstream pointers
+// can sit in a physical alias.
+uint8_t *Host(uint8_t *base, uint32_t va) { return rex::memory::GuestPtr<uint8_t *>(base, va); }
+const uint8_t *Host(const uint8_t *base, uint32_t va) {
+  return rex::memory::GuestPtr<uint8_t *>(const_cast<uint8_t *>(base), va);
+}
+
 uint32_t Ld32(const uint8_t *base, uint32_t va) {
   uint32_t v;
-  std::memcpy(&v, base + va, 4);
+  std::memcpy(&v, Host(base, va), 4);
   return __builtin_bswap32(v);
 }
 uint16_t Ld16(const uint8_t *base, uint32_t va) {
   uint16_t v;
-  std::memcpy(&v, base + va, 2);
+  std::memcpy(&v, Host(base, va), 2);
   return __builtin_bswap16(v);
 }
 void St32(uint8_t *base, uint32_t va, uint32_t v) {
   v = __builtin_bswap32(v);
-  std::memcpy(base + va, &v, 4);
+  std::memcpy(Host(base, va), &v, 4);
   rex::memory::MarkStoreCardsAt(base, va, 4);
+}
+void CopyFromGuest(const uint8_t *base, uint32_t va, uint8_t *dst, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = *Host(base, va + i);
 }
 
 struct Movie {
@@ -148,8 +168,10 @@ void CallGuest(PPCContext &ctx, uint8_t *base, uint32_t address) {
 void TakeHeaders(Movie &m, uint8_t *base, uint32_t slice_va) {
   constexpr uint32_t kBack = 4096;
   const uint32_t from = slice_va > kBack ? slice_va - kBack : 0;
-  const uint8_t *p = base + from;
   const uint32_t n = slice_va - from;
+  uint8_t lookbehind[kBack];
+  CopyFromGuest(base, from, lookbehind, n);
+  const uint8_t *p = lookbehind;
   int64_t picture = -1, sequence = -1;
   for (int64_t i = int64_t(n) - 4; i >= 0; --i) {
     if (p[i] != 0 || p[i + 1] != 0 || p[i + 2] != 1)
@@ -237,6 +259,53 @@ bool OpenDecoder(Movie &m) {
 
 int PlaneIndex(char c) { return c == 'Y' ? 0 : c == 'U' ? 1 : c == 'V' ? 2 : -1; }
 
+#if defined(__SWITCH__)
+struct MoviePlaneSnap {
+  uint32_t va = 0, pitch = 0, width = 0, height = 0;
+};
+MoviePlaneSnap g_movie_y, g_movie_u, g_movie_v;
+std::unordered_set<uint32_t> g_usm_phys_mirrored;
+uint32_t g_movie_chroma_fill = 0;
+// Host copy of the latest decoded picture. Scan-out uploads this as RGBA:
+// the filled guest movie texture was sampled and the panel stayed black.
+std::mutex g_movie_frame_mutex;
+std::vector<uint8_t> g_movie_frame_y, g_movie_frame_u, g_movie_frame_v;
+uint32_t g_movie_frame_w = 0, g_movie_frame_h = 0;
+uint64_t g_movie_frame_gen = 0;
+
+void StoreMovieFrameLocked(const AVFrame *f, bool incomplete) {
+  if (!f || f->width <= 0 || f->height <= 0)
+    return;
+  const int w = f->width, h = f->height;
+  const int cw = w / 2, ch = h / 2;
+  std::lock_guard lock(g_movie_frame_mutex);
+  g_movie_frame_y.resize(size_t(w) * size_t(h));
+  g_movie_frame_u.resize(size_t(cw) * size_t(ch));
+  g_movie_frame_v.resize(size_t(cw) * size_t(ch));
+  for (int y = 0; y < h; ++y) {
+    uint8_t *dst = g_movie_frame_y.data() + size_t(y) * size_t(w);
+    if (incomplete || !f->data[0])
+      std::memset(dst, 0, size_t(w));
+    else
+      std::memcpy(dst, f->data[0] + y * f->linesize[0], size_t(w));
+  }
+  for (int y = 0; y < ch; ++y) {
+    uint8_t *du = g_movie_frame_u.data() + size_t(y) * size_t(cw);
+    uint8_t *dv = g_movie_frame_v.data() + size_t(y) * size_t(cw);
+    if (incomplete || !f->data[1] || !f->data[2]) {
+      std::memset(du, 128, size_t(cw));
+      std::memset(dv, 128, size_t(cw));
+    } else {
+      std::memcpy(du, f->data[1] + y * f->linesize[1], size_t(cw));
+      std::memcpy(dv, f->data[2] + y * f->linesize[2], size_t(cw));
+    }
+  }
+  g_movie_frame_w = uint32_t(w);
+  g_movie_frame_h = uint32_t(h);
+  ++g_movie_frame_gen;
+}
+#endif
+
 // TW2 (2026-11-12): the guest's output planes black (luma 0, chroma 128) at the movie's last size: a picture FFmpeg
 // could not decode (mode 1 only; Sofdec decoded nothing either) is black, not whatever the buffer held before.
 void BlackPlanes(Movie &m, uint8_t *base, uint32_t dec) {
@@ -251,8 +320,11 @@ void BlackPlanes(Movie &m, uint8_t *base, uint32_t dec) {
     if (!plane || pitch < pw)
       continue;
     for (uint32_t y = 0; y < ph; ++y)
-      std::memset(base + plane + y * pitch, luma ? 0 : 128, pw);
+      std::memset(Host(base, plane + y * pitch), luma ? 0 : 128, pw);
     rex::memory::MarkStoreCardsAt(base, plane, pitch * ph);
+#if defined(__SWITCH2__)
+    rex::switch2trace::Record("movie clear", base, plane, 0, pitch * ph);
+#endif
   }
 }
 
@@ -320,7 +392,7 @@ void FinishPicture(Movie &m, uint8_t *base, uint32_t dec, int mode) {
           const int rows = ph < 64 ? ph : 64;
           uint64_t sum = 0;
           for (int y = 0; y < rows; ++y) {
-            const uint8_t *a = base + planes[g] + uint32_t(y) * pitch;
+            const uint8_t *a = Host(base, planes[g] + uint32_t(y) * pitch);
             const uint8_t *b = f->data[k] + y * f->linesize[k];
             for (int x = 0; x < pw; ++x)
               sum += uint32_t(a[x] > b[x] ? a[x] - b[x] : b[x] - a[x]);
@@ -356,6 +428,9 @@ void FinishPicture(Movie &m, uint8_t *base, uint32_t dec, int mode) {
     std::string s = REXCVAR_GET(tw2de_usm_planes);
     return s.size() == 3 ? s : std::string("UVY");
   }();
+#if defined(__SWITCH__)
+  g_movie_chroma_fill = 0;
+#endif
   for (int g = 0; g < 3; ++g) {
     const int k = PlaneIndex(order[g]);
     if (k < 0 || !planes[g])
@@ -366,15 +441,155 @@ void FinishPicture(Movie &m, uint8_t *base, uint32_t dec, int mode) {
       continue;
     for (int y = 0; y < ph; ++y) {
       if (incomplete)  // black: luma 0, chroma 128
-        std::memset(base + planes[g] + uint32_t(y) * pitch, k ? 128 : 0, size_t(pw));
+        std::memset(Host(base, planes[g] + uint32_t(y) * pitch), k ? 128 : 0, size_t(pw));
       else
-        std::memcpy(base + planes[g] + uint32_t(y) * pitch, f->data[k] + y * f->linesize[k], size_t(pw));
+        std::memcpy(Host(base, planes[g] + uint32_t(y) * pitch), f->data[k] + y * f->linesize[k], size_t(pw));
     }
     rex::memory::MarkStoreCardsAt(base, planes[g], pitch * uint32_t(ph));
+#if defined(__SWITCH2__)
+    rex::switch2trace::Record("movie decode", base, planes[g], dec, pitch * uint32_t(ph));
+#endif
+#if defined(__SWITCH__)
+    // Virtual plane bytes and the physical window of CpuToGpuAddress(plane) are
+    // different host copies. A movie copy that reads the physical view otherwise
+    // sees zeros, and the linear movie textures stay empty.
+    const uint32_t gpu = (planes[g] & 0x1FFFFFFFu) + ((((planes[g] >> 20) + 0x200u) & 0x1000u));
+    uint8_t *phys = renut::gpu::GuestPhysicalPtr<uint8_t>(gpu);
+    const uint8_t *virt = Host(base, planes[g]);
+    if (phys && virt && phys != virt) {
+      bool phys_busy = false;
+      for (int y = 0; y < ph && !phys_busy; ++y) {
+        const uint8_t *prow = phys + size_t(y) * pitch;
+        for (int x = 0; x < pw; ++x) {
+          if (prow[x] != 0 && !(k ? prow[x] == 128 : false)) {
+            // A later picture overwrites the mirror this path wrote. A nonzero
+            // page that this path has not written belongs to something else.
+            phys_busy = g_usm_phys_mirrored.count(gpu) == 0;
+            break;
+          }
+        }
+      }
+      if (!phys_busy) {
+        for (int y = 0; y < ph; ++y)
+          std::memcpy(phys + size_t(y) * pitch, virt + size_t(y) * pitch, size_t(pw));
+        rex::memory::MarkStoreCardsHost(phys, size_t(pitch) * uint32_t(ph));
+#if defined(__SWITCH2__)
+        rex::switch2trace::Record("movie mirror", base, 0xA0000000u + gpu, planes[g], pitch * uint32_t(ph));
+#endif
+        g_usm_phys_mirrored.insert(gpu);
+      } else if (m.pictures <= 4) {
+        RexSwitchBootLogf("usm plane mirror skipped gpu=%08X busy=1", gpu);
+      }
+    }
+    if (k == 0)
+      g_movie_y = {planes[g], pitch, uint32_t(pw), uint32_t(ph)};
+    else if (k == 1)
+      g_movie_u = {planes[g], pitch, uint32_t(pw), uint32_t(ph)};
+    else if (k == 2)
+      g_movie_v = {planes[g], pitch, uint32_t(pw), uint32_t(ph)};
+#endif
+  }
+#if defined(__SWITCH__)
+  StoreMovieFrameLocked(f, incomplete);
+#endif
+  if (m.pictures <= 4
+#if defined(__SWITCH2__)
+      && RexSwitch2DiagnosticsEnabled()
+#endif
+  ) {
+    const uint32_t y_plane = planes[2];
+    uint32_t y_min = 255, y_max = 0;
+    if (y_plane && pitch_y >= uint32_t(w) && h > 0) {
+      const uint8_t *row = Host(base, y_plane);
+      for (int x = 0; x < w; ++x) {
+        if (row[x] < y_min)
+          y_min = row[x];
+        if (row[x] > y_max)
+          y_max = row[x];
+      }
+    }
+    REXLOG_INFO("[usm] {:08X}: picture {} wrote planes {:08X} {:08X} {:08X} y_min={} y_max={} incomplete={}",
+                dec, m.pictures, planes[0], planes[1], planes[2], y_min, y_max, incomplete ? 1 : 0);
+#if defined(__SWITCH__)
+    RexSwitchBootLogf("usm picture %llu planes %08X %08X %08X y_min=%u y_max=%u incomplete=%d",
+                      (unsigned long long)m.pictures, planes[0], planes[1], planes[2], y_min, y_max,
+                      incomplete ? 1 : 0);
+    if (y_plane) {
+      const uint32_t gpu = (y_plane & 0x1FFFFFFFu) + ((((y_plane >> 20) + 0x200u) & 0x1000u));
+      const uint8_t *virt = Host(base, y_plane);
+      const uint8_t *phys = renut::gpu::GuestPhysicalPtr<const uint8_t>(gpu);
+      RexSwitchBootLogf("usm plane y cpu=%08X gpu=%08X virt0=%02X phys0=%02X same=%d mirrored=%d", y_plane, gpu,
+                        virt ? virt[0] : 0, phys ? phys[0] : 0, (virt && phys && virt == phys) ? 1 : 0,
+                        g_usm_phys_mirrored.count(gpu) ? 1 : 0);
+      REXLOG_INFO("[usm] plane y cpu={:08X} gpu={:08X} virt0={:02X} phys0={:02X} same={}", y_plane, gpu,
+                  virt ? virt[0] : 0, phys ? phys[0] : 0, (virt && phys && virt == phys) ? 1 : 0);
+    }
+#endif
   }
 }
 
 }  // namespace
+
+#if defined(__SWITCH__)
+// A linear movie texture whose guest bytes are still zero gets the latest decoded
+// plane. Y is the 2048x1024 texture; the two 1024x512 textures take U then V.
+bool Tw2deFillEmptyMovieTexture(uint8_t *dst, uint32_t dst_pitch, uint32_t width, uint32_t height) {
+  if (!dst || !dst_pitch)
+    return false;
+  const MoviePlaneSnap *plane = nullptr;
+  if (width == 2048 && height == 1024)
+    plane = &g_movie_y;
+  else if (width == 1024 && height == 512)
+    plane = (g_movie_chroma_fill++ & 1u) ? &g_movie_v : &g_movie_u;
+  if (!plane || !plane->va || plane->pitch < plane->width)
+    return false;
+  auto *memory = REX_KERNEL_MEMORY();
+  uint8_t *base = memory ? memory->virtual_membase() : nullptr;
+  if (!base)
+    return false;
+  const uint32_t rows = std::min(height, plane->height);
+  const uint32_t cols = std::min({width, plane->width, dst_pitch});
+  for (uint32_t y = 0; y < rows; ++y)
+    std::memcpy(dst + size_t(y) * dst_pitch, Host(base, plane->va + y * plane->pitch), cols);
+  return true;
+}
+
+static uint8_t ClampByte(int v) {
+  if (v < 0)
+    return 0;
+  if (v > 255)
+    return 255;
+  return uint8_t(v);
+}
+
+// Latest decoded movie picture as tightly packed RGBA, BT.601 limited range.
+// Returns the picture generation, or 0 when no picture has been stored.
+uint64_t Tw2deCopyMovieRgba(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height) {
+  std::lock_guard lock(g_movie_frame_mutex);
+  if (!g_movie_frame_gen || !g_movie_frame_w || !g_movie_frame_h)
+    return 0;
+  width = g_movie_frame_w;
+  height = g_movie_frame_h;
+  rgba.resize(size_t(width) * size_t(height) * 4);
+  const uint32_t cw = width / 2;
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t *yp = g_movie_frame_y.data() + size_t(y) * width;
+    const uint8_t *up = g_movie_frame_u.data() + size_t(y / 2) * cw;
+    const uint8_t *vp = g_movie_frame_v.data() + size_t(y / 2) * cw;
+    uint8_t *out = rgba.data() + size_t(y) * width * 4;
+    for (uint32_t x = 0; x < width; ++x) {
+      const int c = int(yp[x]) - 16;
+      const int d = int(up[x / 2]) - 128;
+      const int e = int(vp[x / 2]) - 128;
+      out[x * 4 + 0] = ClampByte((298 * c + 409 * e + 128) >> 8);
+      out[x * 4 + 1] = ClampByte((298 * c - 100 * d - 208 * e + 128) >> 8);
+      out[x * 4 + 2] = ClampByte((298 * c + 516 * d + 128) >> 8);
+      out[x * 4 + 3] = 255;
+    }
+  }
+  return g_movie_frame_gen;
+}
+#endif
 
 // The picture's slices.
 extern "C" REX_FUNC(sub_828C2290) {
@@ -421,16 +636,18 @@ extern "C" REX_FUNC(sub_828C1FA0) {
   uint32_t end = len, next = 0;
   bool last = true;
   if (ptr && len >= 4) {
-    end = NextStartCode(base + ptr, 4, len);
+    end = NextStartCode(Host(base, ptr), 4, len);
     if (end + 3 < len) {
-      next = base[ptr + end + 3];
+      next = *Host(base, ptr + end + 3);
       last = !(next >= 0x01 && next <= 0xAF);
     } else {
       m.unterminated = true;
     }
     if (!m.slices)
       TakeHeaders(m, base, ptr);
-    m.bytes.insert(m.bytes.end(), base + ptr, base + ptr + end);
+    const size_t old = m.bytes.size();
+    m.bytes.resize(old + end);
+    CopyFromGuest(base, ptr, m.bytes.data() + old, end);
     ++m.slices;
   }
   if (cur.mode == 2) {

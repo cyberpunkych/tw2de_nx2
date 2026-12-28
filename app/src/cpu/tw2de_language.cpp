@@ -13,6 +13,7 @@
 // given as text of its own, written for the calls into a frame made below the stack pointer (the assignment copies
 // it). It is set only when the game's list has it, i.e. when the game found a tr0.w2strings; the executable looks for
 // "*.w2strings", so a file of that name should be listed (not tried: there is no such file yet).
+#include <rex/system/guest_fold.h>
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
@@ -40,7 +41,7 @@ uint32_t Be32(const uint8_t *p) { return __builtin_bswap32(*reinterpret_cast<con
 std::string Code(const uint8_t *base, uint32_t va) {
   std::string s;
   for (uint32_t i = 0; va && i < 8; i++) {
-    const uint16_t c = uint16_t(base[va + i * 2] << 8 | base[va + i * 2 + 1]);
+    const uint16_t c = uint16_t((*rex::memory::GuestHookPtr(base, va + i * 2)) << 8 | (*rex::memory::GuestHookPtr(base, va + i * 2 + 1)));
     if (!c)
       break;
     s += char(c);
@@ -49,9 +50,9 @@ std::string Code(const uint8_t *base, uint32_t va) {
 }
 
 bool ListHas(const uint8_t *base, uint32_t manager, uint32_t list, const std::string &code) {
-  const uint32_t items = Be32(base + manager + list), count = Be32(base + manager + list + 4);
+  const uint32_t items = Be32(rex::memory::GuestHookPtr(base, manager + list)), count = Be32(rex::memory::GuestHookPtr(base, manager + list + 4));
   for (uint32_t i = 0; items && i < count && i < 64; i++)
-    if (Code(base, Be32(base + items + i * 16)) == code)
+    if (Code(base, Be32(rex::memory::GuestHookPtr(base, items + i * 16))) == code)
       return true;
   return false;
 }
@@ -69,7 +70,7 @@ extern "C" REX_FUNC(sub_8250D568) {
     if (want == kCodes[i])
       literal = kCodeTable + i * 8;
   const uint32_t manager = ctx.r3.u32, text = ctx.r4.u32, speech = ctx.r5.u32;
-  const std::string had_text = text ? Code(base, Be32(base + text)) : "", had_speech = speech ? Code(base, Be32(base + speech)) : "";
+  const std::string had_text = text ? Code(base, Be32(rex::memory::GuestHookPtr(base, text))) : "", had_speech = speech ? Code(base, Be32(rex::memory::GuestHookPtr(base, speech))) : "";
   bool set_text = false, set_speech = false;
   // A code of two or three letters that is not in the table: its text in a 128-byte frame of this hook's own, above
   // where a callee keeps its link register and homes its arguments.
@@ -78,8 +79,8 @@ extern "C" REX_FUNC(sub_8250D568) {
     ctx.r1.u64 = stack - 128;
     literal = ctx.r1.u32 + 80;
     for (size_t i = 0; i <= want.size(); i++) {
-      base[literal + i * 2] = 0;
-      base[literal + i * 2 + 1] = i < want.size() ? uint8_t(want[i]) : 0;
+      (*rex::memory::GuestHookPtr(base, literal + i * 2)) = 0;
+      (*rex::memory::GuestHookPtr(base, literal + i * 2 + 1)) = i < want.size() ? uint8_t(want[i]) : 0;
     }
   }
   if (literal && Code(base, literal) == want) {

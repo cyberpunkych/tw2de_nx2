@@ -17,6 +17,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xfile.h>
+#include <rex/system/switch2_copy_trace.h>
 #include <rex/thread/mutex.h>
 
 #include <span>
@@ -30,6 +31,7 @@ namespace rex::system {
 // tw2de (2026-10-25): the prerendered movies (the game's .wmp files, "white_data\movie\..."), counted while a
 // file object of one is open: the renderer holds the game to 30 fps on a display interval of 1 while one plays
 // (OpenMovieFiles, declared where it is used: no header of the SDK changes for it).
+// TW2 Switch 2: the intro and title movies are .usm. Count those too, so scan-out can tell when a movie ends.
 namespace {
 std::atomic<int> g_open_movies{0};
 
@@ -42,7 +44,7 @@ bool IsMovie(const rex::filesystem::File* file) {
   std::string ext = path.substr(path.size() - 4);
   for (char& c : ext)
     c = char(std::tolower(static_cast<unsigned char>(c)));
-  return ext == ".wmp";
+  return ext == ".wmp" || ext == ".usm";
 }
 }  // namespace
 
@@ -199,6 +201,12 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
                   buffer_length),
               size_t(byte_offset), &bytes_read);
           if (XSUCCEEDED(result)) {
+#if defined(__SWITCH2__)
+            if (buffer_physical_heap && bytes_read) {
+              rex::switch2trace::Record("file read", memory()->virtual_membase(), buffer_guest_address,
+                                        uint32_t(byte_offset), uint32_t(bytes_read), 0);
+            }
+#endif
             if (buffer_physical_heap) {
               buffer_physical_heap->TriggerCallbacks(
                   rex::thread::global_critical_region::AcquireDirect(), buffer_guest_address,

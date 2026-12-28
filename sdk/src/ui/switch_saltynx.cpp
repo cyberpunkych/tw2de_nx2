@@ -565,6 +565,12 @@ struct ReturnSm {
 }  // namespace
 
 void Start() {
+#if defined(__SWITCH2__)
+  // SaltyNX / SaltySD named ports are Switch 1. Connecting or scanning shared
+  // memory from this process is what constructor 102 did when the Switch 2
+  // diagnostic NRO died.
+  return;
+#endif
   if (!g_enabled.load(std::memory_order_relaxed)) {
     return;
   }
@@ -776,6 +782,14 @@ void Start() {
 }
 
 void Update(double fps_second, double fps_average, uint32_t width, uint32_t height, uint64_t frames) {
+#if defined(__SWITCH2__)
+  (void)fps_second;
+  (void)fps_average;
+  (void)width;
+  (void)height;
+  (void)frames;
+  return;
+#endif
   // Remembered before publishing. If the block appears later (overlay opened afterwards, or SaltyNX
   // slow to hand out the memory), it is seeded with these values the moment it exists.
   const double cap = fps_second < 0.0 ? 0.0 : (fps_second > 255.0 ? 255.0 : fps_second);
@@ -846,6 +860,11 @@ void Update(double fps_second, double fps_average, uint32_t width, uint32_t heig
  * presents.
  */
 void Beat(uint32_t width, uint32_t height) {
+#if defined(__SWITCH2__)
+  (void)width;
+  (void)height;
+  return;
+#endif
   BlockFps* block = g_fps.load(std::memory_order_acquire);
   // If the magic is gone, the pointer is not valid. It is dropped and the profiler thread's one-second
   // tick recovers it: this runs on the ring thread on every frame, so no IPC and no searching here.
@@ -884,6 +903,9 @@ void Beat(uint32_t width, uint32_t height) {
 void Enable(bool enabled) { g_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed); }
 
 bool BaseMode(bool real) {
+#if defined(__SWITCH2__)
+  return real;
+#endif
   BlockReverseNx* reverse = g_reverse.load(std::memory_order_acquire);
   if (!reverse) {
     return real;

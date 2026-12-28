@@ -24,6 +24,14 @@
 namespace renut::gpu {
 
 constexpr uint32_t kFramesInFlight = 2;
+// Desktop and Switch 1 present BGRA. Switch 2 OunceVK's VI surface presents
+// R8G8B8A8_UNORM (Vulkan format 37); a BGRA request finds no compatible format
+// and the swapchain is never created.
+#if defined(__SWITCH2__)
+constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+#else
+constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+#endif
 constexpr uint32_t kTextureDescriptorCount = 8192;
 constexpr uint32_t kSamplerDescriptorCount = 256;
 constexpr uint32_t kInvalidDescriptor = UINT32_MAX;
@@ -93,6 +101,7 @@ struct PresentImage {
   uint32_t source_width = 0;   // region to scan out (0 = whole texture)
   uint32_t source_height = 0;
   float gamma = 0.0f;  // tw2de (tw2de_renut_diag_show_texture): the scan-out's exponent, 0 = the output gamma
+  bool flip_v = false;  // Switch 2 Vulkan: movie RGBA rows are stored top first; present V=0 is the bottom
 };
 
 

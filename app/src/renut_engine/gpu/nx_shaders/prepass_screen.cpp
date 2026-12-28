@@ -577,7 +577,7 @@ void PrepassScreen::DrawMenu(uint32_t *dst, uint32_t stride, const MenuText &m) 
   const int top = title_y + S(46);
   const int room = height_ - top - S(8 + 30 + footer_lines * 24 + 12);
   const int n = std::max(int(m.rows.size()), 1);
-  const int row_h = std::clamp(room / n, S(28), S(38));
+  const int row_h = std::clamp(room / n, S(n > 8 && !m.plain ? 24 : 28), S(38));
   // The selection bar: from the accents above the capitals to the descenders, three pixels more each side, as far as
   // the row height allows (it never reaches the next row's letters).
   const float px = 24.0f * scale_;

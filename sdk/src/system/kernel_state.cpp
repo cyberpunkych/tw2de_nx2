@@ -33,6 +33,10 @@
 #include <thread>
 
 #include <rex/cvar.h>
+#include <rex/platform.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/switch_boot_log.h>
+#endif
 #include <rex/system/flags.h>
 #include <rex/system/guest_path.h>
 #include <rex/system/user_module.h>
@@ -72,6 +76,9 @@ KernelState::KernelState(Runtime* emulator)
       memory_(emulator->memory()),
       dispatch_thread_running_(false),
       dpc_list_(emulator->memory()) {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: constructor start");
+#endif
   function_dispatcher_ = emulator->function_dispatcher();
   file_system_ = emulator->file_system();
 
@@ -80,62 +87,169 @@ KernelState::KernelState(Runtime* emulator)
   user_profile_->set_kernel_state(this);
 
   auto user_data_root = emulator_->user_data_root();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("KernelState: user data root %s", user_data_root.string().c_str());
+  RexSwitchBootLog("KernelState: absolute user data root start");
+#endif
   if (!user_data_root.empty()) {
     user_data_root = std::filesystem::absolute(user_data_root);
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("KernelState: absolute user data root done %s", user_data_root.string().c_str());
+#endif
   content_manager_ = std::make_unique<xam::ContentManager>(this, user_data_root);
 
   if (shared_kernel_state_ != nullptr) {
     REXSYS_ERROR("KernelState constructed but shared_kernel_state_ already set");
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("KernelState: double initialization");
+#endif
     rex::FatalError("Double initialization of KernelState");
   }
   shared_kernel_state_ = this;
 
   // Allocate KernelGuestGlobals early so xboxkrnl module can wire exports.
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write SystemHeapAlloc start");
+#endif
   kernel_guest_globals_ = memory_->SystemHeapAlloc(sizeof(KernelGuestGlobals));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("KernelState: guest write SystemHeapAlloc done 0x%08X", kernel_guest_globals_);
+#endif
   auto globals = memory_->TranslateVirtual<KernelGuestGlobals*>(kernel_guest_globals_);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write memset KernelGuestGlobals start");
+#endif
   std::memset(globals, 0, sizeof(KernelGuestGlobals));
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write memset KernelGuestGlobals done");
+#endif
 
   // Initialize object type pool tags
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write pool tags start");
+#endif
   globals->ExThreadObjectType.pool_tag = memory::make_fourcc('T', 'h', 'r', 'd');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ExThreadObjectType");
+#endif
   globals->ExEventObjectType.pool_tag = memory::make_fourcc('E', 'v', 'n', 't');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ExEventObjectType");
+#endif
   globals->ExMutantObjectType.pool_tag = memory::make_fourcc('M', 'u', 't', 'a');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ExMutantObjectType");
+#endif
   globals->ExSemaphoreObjectType.pool_tag = memory::make_fourcc('S', 'e', 'm', 'a');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ExSemaphoreObjectType");
+#endif
   globals->ExTimerObjectType.pool_tag = memory::make_fourcc('T', 'i', 'm', 'r');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ExTimerObjectType");
+#endif
   globals->IoCompletionObjectType.pool_tag = memory::make_fourcc('I', 'o', 'C', 'p');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write IoCompletionObjectType");
+#endif
   globals->IoDeviceObjectType.pool_tag = memory::make_fourcc('I', 'o', 'D', 'v');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write IoDeviceObjectType");
+#endif
   globals->IoFileObjectType.pool_tag = memory::make_fourcc('I', 'o', 'F', 'l');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write IoFileObjectType");
+#endif
   globals->ObDirectoryObjectType.pool_tag = memory::make_fourcc('O', 'b', 'D', 'r');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ObDirectoryObjectType");
+#endif
   globals->ObSymbolicLinkObjectType.pool_tag = memory::make_fourcc('O', 'b', 'S', 'l');
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write ObSymbolicLinkObjectType");
+#endif
 
   // Initialize UsbdBootEnumerationDoneEvent as a signaled manual-reset event
   auto* usbd_event = reinterpret_cast<X_DISPATCH_HEADER*>(&globals->UsbdBootEnumerationDoneEvent);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write UsbdBootEnumerationDoneEvent start");
+#endif
   usbd_event->type = 1;  // NotificationEvent
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write UsbdBootEnumerationDoneEvent type");
+#endif
   usbd_event->signal_state = 1;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write UsbdBootEnumerationDoneEvent signal_state");
+#endif
 
   // Initialize OddObj self-referencing pointer
   uint32_t oddobject_offset = kernel_guest_globals_ + offsetof(KernelGuestGlobals, OddObj);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write OddObj start");
+#endif
   globals->OddObj.field0 = 0x1000000;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write OddObj field0");
+#endif
   globals->OddObj.field4 = 1;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write OddObj field4");
+#endif
   globals->OddObj.points_to_self =
       oddobject_offset + offsetof(X_UNKNOWN_TYPE_REFED, points_to_self);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write OddObj points_to_self");
+#endif
   globals->OddObj.points_to_prior = globals->OddObj.points_to_self;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write OddObj points_to_prior");
+#endif
 
   // Initialize process structs
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write idle_process start");
+#endif
   InitializeProcess(&globals->idle_process, X_PROCTYPE_IDLE, 0, 0, 0);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write idle_process done");
+  RexSwitchBootLog("KernelState: guest write idle_process quantum start");
+#endif
   globals->idle_process.quantum = 0x7F;
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write idle_process quantum done");
+  RexSwitchBootLog("KernelState: guest write system_process start");
+#endif
 
   InitializeProcess(&globals->system_process, X_PROCTYPE_SYSTEM, 2, 5, 9);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write system_process done");
+  RexSwitchBootLog("KernelState: guest write system_process TLS start");
+#endif
   SetProcessTLSVars(&globals->system_process, 32, 0, 0);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write system_process TLS done");
+#endif
 
   // Title process needs minimal initialization here so threads created before
   // SetExecutableModule() (e.g. XMA decoder) can link into its thread_list.
   // SetExecutableModule() will re-initialize it fully with XEX header values.
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write title_process start");
+#endif
   InitializeProcess(&globals->title_process, X_PROCTYPE_USER, 0, 0, 0);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write title_process done");
+  RexSwitchBootLog("KernelState: constructor done");
+#endif
 }
 
 void KernelState::InitializeProcess(X_KPROCESS* process, uint32_t process_type, uint8_t unk_18,
                                     uint8_t unk_19, uint8_t unk_1A) {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write InitializeProcess fields start");
+#endif
   process->unk_18 = unk_18;
   process->unk_19 = unk_19;
   process->unk_1A = unk_1A;
@@ -146,13 +260,27 @@ void KernelState::InitializeProcess(X_KPROCESS* process, uint32_t process_type, 
   process->kernel_stack_size = 16 * 1024;
   process->tls_slot_size = 0x80;
   process->process_type = static_cast<uint8_t>(process_type);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write InitializeProcess fields done");
+  RexSwitchBootLog("KernelState: guest write InitializeProcess thread_list start");
+#endif
   util::XeInitializeListHead(&process->thread_list, memory_);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write InitializeProcess thread_list done");
+  RexSwitchBootLog("KernelState: guest write InitializeProcess unk_54 start");
+#endif
   util::XeInitializeListHead(&process->unk_54, memory_);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write InitializeProcess unk_54 done");
+#endif
 }
 
 void KernelState::SetProcessTLSVars(X_KPROCESS* process, uint32_t num_slots, uint32_t tls_data_size,
                                     uint32_t tls_raw_data_address) {
   uint32_t slots_padded = (num_slots + 3) & ~uint32_t(3);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write SetProcessTLSVars start");
+#endif
   process->tls_slot_size = static_cast<uint16_t>(4 * slots_padded);
   process->tls_static_data_address = tls_raw_data_address;
 
@@ -169,6 +297,9 @@ void KernelState::SetProcessTLSVars(X_KPROCESS* process, uint32_t num_slots, uin
       process->tls_slot_bitmap[i] = 0;
     }
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("KernelState: guest write SetProcessTLSVars done");
+#endif
 }
 
 KernelState::~KernelState() {

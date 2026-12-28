@@ -23,6 +23,9 @@
 #include <rex/filesystem.h>
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
+#if REX_PLATFORM_SWITCH
+#include <rex/switch_boot_log.h>
+#endif
 #include <rex/audio/audio_system.h>
 #if REX_PLATFORM_SWITCH
 #include <rex/audio/switch/switch_audio_system.h>
@@ -85,26 +88,70 @@ system::AchievementManager& ReXApp::achievements() const {
 }
 
 bool ReXApp::OnInitialize() {
-  if (!SetupEnvironment())
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: start");
+#endif
+  if (!SetupEnvironment()) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnInitialize: SetupEnvironment failed");
+#endif
     return false;
-  if (!SetupPresentation())
+  }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: SetupEnvironment done");
+#endif
+  if (!SetupPresentation()) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnInitialize: SetupPresentation failed");
+#endif
     return false;
+  }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: SetupPresentation done");
+#endif
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: OnFinalizePaths start");
+#endif
   auto paths = OnFinalizePaths(resolved_defaults_, MakeResumeCallback());
   if (!paths) {
     // Async: consumer will invoke resume when ready. OnInitialize returns
     // true so the event loop keeps pumping (wizard dialogs render).
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnInitialize: OnFinalizePaths deferred");
+#endif
     return true;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: OnFinalizePaths done");
+  RexSwitchBootLog("OnInitialize: ConstructRuntime start");
+#endif
 
-  if (!ConstructRuntime(*paths))
+  if (!ConstructRuntime(*paths)) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("OnInitialize: ConstructRuntime failed");
+#endif
     return false;
+  }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: ConstructRuntime done");
+  RexSwitchBootLog("OnInitialize: LaunchModule start");
+#endif
   LaunchModule();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("OnInitialize: LaunchModule queued");
+#endif
   return true;
 }
 
 bool ReXApp::SetupEnvironment() {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("SetupEnvironment: start");
+#endif
   auto exe_dir = rex::filesystem::GetExecutableFolder();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("SetupEnvironment: exe folder %s", exe_dir.string().c_str());
+#endif
 
   std::filesystem::path game_dir;
   std::string game_data_cvar = REXCVAR_GET(game_data_root);
@@ -146,6 +193,9 @@ bool ReXApp::SetupEnvironment() {
   PathConfig path_config{game_dir,  user_dir,     update_dir,
                          cache_dir, metadata_dir, exe_dir / (std::string(GetName()) + ".toml")};
   OnConfigurePaths(path_config);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("SetupEnvironment: game data %s", path_config.game_data_root.string().c_str());
+#endif
   game_data_root_ = path_config.game_data_root;
   user_data_root_ = path_config.user_data_root;
   update_data_root_ = path_config.update_data_root;
@@ -155,8 +205,14 @@ bool ReXApp::SetupEnvironment() {
   resolved_defaults_ = std::move(path_config);
 
   // Load config FIRST so log cvars have final values
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("SetupEnvironment: config path %s", config_path_.string().c_str());
+#endif
   if (std::filesystem::exists(config_path_))
     rex::cvar::LoadConfig(config_path_);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("SetupEnvironment: config checked");
+#endif
 
   // The paths above were resolved from the cvars before the config file was read, so path keys set only in
   // <app>.toml (game_data_root, ...) were ignored. Re-resolve each one the config now sets.
@@ -198,7 +254,13 @@ bool ReXApp::SetupEnvironment() {
 #endif
   }
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("SetupEnvironment: opening session log in %s", log_config.log_dir.c_str());
+#endif
   rex::InitLogging(log_config);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("SetupEnvironment: session logging ready");
+#endif
   rex::RegisterLogLevelCallback();
 
   log_sink_ = std::make_shared<rex::LogCaptureSink>();
@@ -228,18 +290,34 @@ bool ReXApp::SetupEnvironment() {
 }
 
 bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: start");
+  RexSwitchBootLogf("ConstructRuntime: game data %s", paths.game_data_root.string().c_str());
+#endif
   if (paths.game_data_root.empty()) {
     auto msg = std::string("--game_data_root was not provided.");
     REXLOG_ERROR("{}", msg);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: game data root empty");
+#endif
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: checking game data directory");
+#endif
   if (!std::filesystem::is_directory(paths.game_data_root)) {
     auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
     REXLOG_ERROR("{}", msg);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: game data directory missing");
+#endif
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: game data directory ok");
+#endif
 
   game_data_root_ = paths.game_data_root;
   user_data_root_ = paths.user_data_root;
@@ -247,33 +325,69 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   cache_root_ = paths.cache_root;
   metadata_root_ = paths.metadata_root;
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: creating Runtime");
+#endif
   runtime_ =
       std::make_unique<rex::Runtime>(paths.game_data_root, paths.user_data_root,
                                      paths.update_data_root, paths.cache_root, paths.metadata_root);
   runtime_->set_app_context(&app_context());
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: Runtime created");
+#endif
 
   // The window already exists from SetupPresentation; publish it to the
   // runtime before Setup so hooks and native rendering see it.
   if (window_) {
     runtime_->set_display_window(window_.get());
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: display window published");
+#endif
   }
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: Runtime::Setup start");
+#endif
   auto status = runtime_->Setup(ppc_info_, std::move(config_));
   if (XFAILED(status)) {
     REXLOG_ERROR("Runtime setup failed: {:08X}", status);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("ConstructRuntime: Runtime::Setup failed %08X", status);
+#endif
     return false;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: Runtime::Setup done");
+#endif
 
   if (window_ && runtime_->input_system()) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: attaching input window");
+#endif
     static_cast<rex::input::InputSystem*>(runtime_->input_system())->AttachWindow(window_.get());
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: input window attached");
+#endif
   }
 
   if (ppc_info_.register_modules) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: register_modules start");
+#endif
     ppc_info_.register_modules(runtime_->kernel_state());
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: register_modules done");
+#endif
   }
 
   std::string xex_image = "game:\\default.xex";
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: OnLoadXexImage start");
+#endif
   OnLoadXexImage(xex_image);
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLogf("ConstructRuntime: OnLoadXexImage done %s", xex_image.c_str());
+#endif
 
   // Mirrors the game:\ / d:\ -> game_data_root mapping in Runtime::SetupVfs.
   {
@@ -288,36 +402,74 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("ConstructRuntime: checking XEX %s", xex_host.string().c_str());
+#endif
     if (!std::filesystem::is_regular_file(xex_host)) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLog("ConstructRuntime: entrypoint XEX missing");
+#endif
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
       return false;
     }
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: entrypoint XEX found");
+#endif
   }
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: LoadXexImage start");
+#endif
   status = runtime_->LoadXexImage(xex_image);
   if (XFAILED(status)) {
     auto msg = fmt::format("Failed to load XEX ({}): {:08X}", xex_image, status);
     REXLOG_ERROR("{}", msg);
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLogf("ConstructRuntime: LoadXexImage failed %08X", status);
+#endif
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: LoadXexImage done");
+  RexSwitchBootLog("ConstructRuntime: OnPostLoadXexImage start");
+#endif
 
   OnPostLoadXexImage();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: OnPostLoadXexImage done");
+#endif
 
   if (ppc_info_.rexcrt_heap) {
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: rexcrt heap start");
+#endif
     if (!rex::kernel::crt::InitHeap(REXCVAR_GET(rexcrt_heap_size_mb), runtime_->memory())) {
       REXLOG_ERROR("Failed to initialize rexcrt heap");
+#if REX_PLATFORM_SWITCH
+      RexSwitchBootLog("ConstructRuntime: rexcrt heap failed");
+#endif
       return false;
     }
+#if REX_PLATFORM_SWITCH
+    RexSwitchBootLog("ConstructRuntime: rexcrt heap done");
+#endif
   }
 
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: OnPostSetup start");
+#endif
   OnPostSetup();
+#if REX_PLATFORM_SWITCH
+  RexSwitchBootLog("ConstructRuntime: OnPostSetup done");
+#endif
 
 #if REX_PLATFORM_SWITCH
   // Diagnostic only; does nothing unless neon_probe.flag is in the log folder.
   RexSwitchNeonProbe();
+  RexSwitchBootLog("ConstructRuntime: done");
 #endif
 
   return true;

@@ -17,6 +17,7 @@
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/entry.h>
 #include <rex/filesystem/file.h>
+#include <rex/system/guest_fold.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xio.h>
 #include <rex/system/xiocompletion.h>
@@ -42,7 +43,7 @@ class X_FILE_DIRECTORY_INFORMATION {
   char file_name[1];               // 0x40
 
   void Write(uint8_t* base, uint32_t p) {
-    uint8_t* dst = base + p;
+    uint8_t* dst = rex::memory::GuestHookPtr(base, p);
     uint8_t* src = reinterpret_cast<uint8_t*>(this);
     X_FILE_DIRECTORY_INFORMATION* right;
     do {

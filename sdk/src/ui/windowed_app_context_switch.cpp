@@ -12,6 +12,7 @@
 #include <cstdlib>
 
 #include <rex/logging.h>
+#include <rex/switch_boot_log.h>
 #include <rex/ui/window_switch.h>
 
 #include <switch.h>
@@ -79,6 +80,7 @@ SwitchWindowedAppContext::~SwitchWindowedAppContext() {
 }
 
 bool SwitchWindowedAppContext::Initialize() {
+  RexSwitchBootLogf("app context: initialize, applet type %d", int(appletGetAppletType()));
   if (appletGetAppletType() != AppletType_Application) {
     // Applet mode leaves ~400 MB, far from the guest's needs.
     REXLOG_WARN("Switch: not running as an application (applet type {}); launch through title "
@@ -105,6 +107,7 @@ bool SwitchWindowedAppContext::Initialize() {
   REXLOG_INFO("Switch: {} mode, {}",
               rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console) ? "docked" : "handheld",
               FocusStateName(appletGetFocusState()));
+  RexSwitchBootLog("app context: initialize done");
   return true;
 }
 

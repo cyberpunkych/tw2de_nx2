@@ -1465,6 +1465,28 @@ static void StallDumpOnRequest() {
   if (now - last_look >= std::chrono::seconds(1)) {
     last_look = now;
     std::error_code ec;
+#if defined(__SWITCH2__)
+    // The USB transfer tool cannot delete files. This explicit request removes
+    // only the walking-test flag and the diagnostic files created for testing.
+    // The current session keeps its isolated user directory until it exits.
+    const std::filesystem::path cleanup = "/switch/tw2de_end_walk_test";
+    if (std::filesystem::exists(cleanup, ec)) {
+      bool removed = true;
+      for (const char *path : {"/switch/tw2de_walk_test", "/switch/tw2de.toml", "/switch/tw2de_diagnostics"}) {
+        std::error_code remove_ec;
+        std::filesystem::remove(path, remove_ec);
+        if (remove_ec) {
+          removed = false;
+          REXLOG_ERROR("[test] could not remove {}: {}", path, remove_ec.message());
+        }
+      }
+      if (removed) {
+        std::filesystem::remove(cleanup, ec);
+        REXLOG_INFO("[test] walking-test and diagnostic files removed; normal settings apply at next start");
+      }
+    }
+    ec.clear();
+#endif
     const std::filesystem::path trigger = NextToExecutable("stall_dump_now");
     if (std::filesystem::exists(trigger, ec)) {
       std::filesystem::remove(trigger, ec);
@@ -1755,9 +1777,12 @@ void BeforeDeviceCreated() {
 #if defined(RENUT_SHADER_CACHE_FILE)
   LoadShaderCacheFile();  // tw2de: the tag reads it
 #endif
-  const std::string tag = fmt::format("renut|layout {}|spirv {} {}|entries {}", g_shaderCacheLayout,
+  std::string tag = fmt::format("renut|layout {}|spirv {} {}|entries {}", g_shaderCacheLayout,
                                       g_spirvCacheCompressedSize, g_spirvCacheDecompressedSize,
                                       g_shaderCacheEntryCount);
+#if defined(__SWITCH2__)
+  tag += "|original-vertex-inputs-and-game-blend-1|texture-descriptor-16bit-1";
+#endif
   plume::ConfigureVulkanPipelineCache(path.string(), tag);
 #if defined(__SWITCH__)
   // A save writes nothing, without asking the driver for its data, when every creation since the last one hit.

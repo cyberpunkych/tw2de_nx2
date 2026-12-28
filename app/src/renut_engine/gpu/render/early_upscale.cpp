@@ -32,6 +32,11 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-11-17): sdk/src/system/x
 #include "host_shaders/early_easu_ps.deko3d.h"
 #include "host_shaders/early_upscale_ps.deko3d.h"
 #include "host_shaders/fullscreen_vs.deko3d.h"
+#if defined(__SWITCH2__)
+#include "host_shaders/early_easu_ps.spirv.h"
+#include "host_shaders/early_upscale_ps.spirv.h"
+#include "host_shaders/fullscreen_vs.spirv.h"
+#endif
 
 namespace renut::gpu {
 namespace {

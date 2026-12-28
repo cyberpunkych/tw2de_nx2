@@ -16,6 +16,7 @@
 // call in the render loop's refresh block), with either value of the info's byte; the game's frames come from
 // 0x82EF1744 (its render-frame command) and the loading screen's from 0x82EEBFD0 (sub_82EEBE88), which are left alone.
 // tw2de_diag_frames: a log line a call (the time since the last call's start and end).
+#include <rex/system/guest_fold.h>
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
@@ -42,7 +43,7 @@ REX_EXTERN(__imp__sub_82EEAF48);
 
 namespace {
 constexpr uint32_t kRefreshCall = 0x82EEC308;  // the return address of the refresh block's call
-uint32_t Byte(const uint8_t *base, uint32_t va) { return va ? base[va] : 0xFFu; }
+uint32_t Byte(const uint8_t *base, uint32_t va) { return va ? (*rex::memory::GuestHookPtr(base, va)) : 0xFFu; }
 // The render thread only (the frame function's one caller thread).
 std::chrono::steady_clock::time_point g_last_start, g_last_end, g_last_game_frame;
 double g_last_took = 0;

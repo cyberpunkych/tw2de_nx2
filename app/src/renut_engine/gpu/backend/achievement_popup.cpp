@@ -37,6 +37,9 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/x
 #include "renut_engine/gpu/nx_shaders/ui_language.h"  // TW2 (2026-11-14)
 #include "renut_engine/gpu/nx_shaders/prepass_screen.h"  // tw2de (2026-10-28): RasterGlyphs
 #include "host_shaders/popup_ps.deko3d.h"
+#if defined(__SWITCH2__)
+#include "host_shaders/popup_ps.spirv.h"
+#endif
 #else
 #define RENUT_ACHIEVEMENT_POPUP 0
 #endif
@@ -55,7 +58,7 @@ constexpr int64_t kFadeInMs = 250, kFadeOutMs = 600;
 constexpr int32_t kMarginPx = 16;  // from the picture's top left, at 720 lines
 constexpr int64_t kTestDelayMs = 4000;
 constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
-constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_UNORM;  // video.cpp's
+constexpr plume::RenderFormat kSwapChainFormat = renut::gpu::kSwapChainFormat;
 
 struct Pending {
   uint32_t id = 0;

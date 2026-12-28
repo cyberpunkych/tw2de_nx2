@@ -16,6 +16,7 @@
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/switch_boot_log.h>
 #include <rex/ui/windowed_app.h>
 #include <rex/ui/windowed_app_context_switch.h>
 
@@ -60,18 +61,26 @@ namespace {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  RexSwitchBootLogf("main: entered, argc=%d argv0=%s", argc,
+                    (argc > 0 && argv && argv[0]) ? argv[0] : "(none)");
   auto remaining = rex::cvar::Init(argc, argv);
+  RexSwitchBootLog("main: cvar init done");
   rex::cvar::ApplyEnvironment();
   rex::InitLoggingEarly();
+  RexSwitchBootLog("main: early logging ready");
 
   int result;
   {
     rex::ui::SwitchWindowedAppContext app_context;
+    RexSwitchBootLog("main: windowed app context constructed");
     if (!app_context.Initialize()) {
+      RexSwitchBootLog("main: windowed app context initialize failed");
       ExitProcess(EXIT_FAILURE);
     }
+    RexSwitchBootLog("main: windowed app context initialized");
 
     std::unique_ptr<rex::ui::WindowedApp> app = rex::ui::GetWindowedAppCreator()(app_context);
+    RexSwitchBootLog("main: app object created");
 
     // Match remaining positional args to the app's expected options.
     const auto& option_names = app->GetPositionalOptions();
@@ -82,7 +91,9 @@ int main(int argc, char* argv[]) {
     }
     app->SetParsedArguments(std::move(parsed));
 
+    RexSwitchBootLog("main: calling OnInitialize");
     const bool initialized = app->OnInitialize();
+    RexSwitchBootLogf("main: OnInitialize returned %d", initialized ? 1 : 0);
     if (!initialized) {
       REXLOG_ERROR("Switch: app initialization failed");
     }

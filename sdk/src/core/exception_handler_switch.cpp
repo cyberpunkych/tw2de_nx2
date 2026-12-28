@@ -94,6 +94,8 @@ extern "C" bool RexSwitchSehHandleFault(ThreadExceptionDump* ctx);
 extern "C" void RexSwitchPerfCount(unsigned id);
 // rexglue log folder, ending in '/' (switch_crash_hooks.c).
 extern "C" const char* RexSwitchLogDir(void);
+extern "C" void RexSwitchBootLog(const char* message);
+extern "C" void RexSwitchBootLogf(const char* fmt, ...);
 extern "C" size_t RexLogUnwrittenTail(char* out, size_t cap);  // logging.cpp (log_file_writer)
 
 /*
@@ -514,7 +516,20 @@ void WriteCrashFile(const char* data, size_t len) {
   char file_path[FS_MAX_PATH];
   std::snprintf(file_path, sizeof(file_path), "%srex_crash.log", RexSwitchLogDir());
   if ((fsdevTranslatePath(file_path, &fs, path) < 0 || !fs) &&
+      (fsdevTranslatePath("sdmc:/switch/log/rex_crash.log", &fs, path) < 0 || !fs) &&
       (fsdevTranslatePath("sdmc:/switch/rex_crash.log", &fs, path) < 0 || !fs)) {
+    FILE* fallback = std::fopen(file_path, "ab");
+    if (!fallback) {
+      fallback = std::fopen("sdmc:/switch/log/rex_crash.log", "ab");
+    }
+    if (fallback) {
+      std::fwrite(data, 1, len, fallback);
+      std::fflush(fallback);
+      std::fclose(fallback);
+      RexSwitchBootLog("crash log written through stdio fallback");
+    } else {
+      RexSwitchBootLog("crash log write failed: path translate and stdio fallback");
+    }
     return;
   }
   // tw2de (2026-10-25): the run's first write starts the file anew (an older run's crash is not appended to); the
@@ -525,12 +540,26 @@ void WriteCrashFile(const char* data, size_t len) {
   fsFsCreateFile(fs, path, 0, 0);  // fails if it already exists, which is fine
   FsFile f;
   if (R_FAILED(fsFsOpenFile(fs, path, FsOpenMode_Write | FsOpenMode_Append, &f))) {
+    /* libounce fs IPC failed: fall back to the newlib path that already wrote rex_stderr.log. */
+    FILE* fallback = std::fopen(file_path, "ab");
+    if (!fallback) {
+      fallback = std::fopen("sdmc:/switch/log/rex_crash.log", "ab");
+    }
+    if (fallback) {
+      std::fwrite(data, 1, len, fallback);
+      std::fflush(fallback);
+      std::fclose(fallback);
+      RexSwitchBootLog("crash log written through stdio after fs open failed");
+    } else {
+      RexSwitchBootLog("crash log write failed: fs open and stdio fallback");
+    }
     return;
   }
   s64 size = 0;
   fsFileGetSize(&f, &size);
   fsFileWrite(&f, size, data, len, FsWriteOption_Flush);
   fsFileClose(&f);
+  RexSwitchBootLog("crash log written");
 }
 
 }  // namespace
@@ -541,8 +570,10 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
   // does not write: the first one is what explains what happened.
   static std::atomic_flag busy = ATOMIC_FLAG_INIT;
   if (busy.test_and_set()) {
+    RexSwitchBootLog("crash log skipped: already writing");
     return;
   }
+  RexSwitchBootLogf("crash log start: %s", reason ? reason : "?");
   static CrashBuf b;
   b.len = 0;
 
@@ -868,8 +899,8 @@ namespace {
      * it would be 40,000 and the kernel runs out of blocks. The same instruction is retried, without touching the PC.
      */
     if (!has_permission) {
-      constexpr size_t kPhysicalIni = 0x100000000ull;
-      constexpr size_t kPhysicalEnd = 0x120000000ull;
+      constexpr size_t kPhysicalIni = 0xA0000000ull;
+      constexpr size_t kPhysicalEnd = 0xC0001000ull;
       constexpr size_t kChunk = 0x400000;  // 4 MB: fewer chunks and fewer mappings
       size_t offset = 0;
       if (RexGmWindowToOffset(far, &offset) && offset >= kPhysicalIni && offset < kPhysicalEnd) {
@@ -957,8 +988,12 @@ namespace {
   // not another exception: it ends with error 2345-0102.
   (void)far;
   (void)esr;
+  RexSwitchBootLogf("fatal %s pc=0x%llx far=0x%llx esr=0x%x",
+                    data_abort ? "memory access fault" : "CPU exception",
+                    (unsigned long long)pc, (unsigned long long)far, esr);
   RexSwitchCrashLog(data_abort ? "memory access fault" : "CPU exception", ctx,
                     ctx->sp.x, pc);
+  RexSwitchBootLog("fatal crash log written");
   // tw2de (2026-11-10): what the handlers logged (the guest access violation and its guest context) reaches the
   // file before the abort: the log writer is asynchronous, and LR's first crashes left only zeros at the log's end.
   svcSleepThread(300'000'000);
@@ -1182,7 +1217,7 @@ extern "C" void RexSwitchNeonProbe(void) {
     std::fclose(log);
     return;
   }
-  (void)*reinterpret_cast<volatile uint32_t*>(page);  // map it into this view
+  (void)*reinterpret_cast<volatile uint32_t*>(RexGmShadowFor(reinterpret_cast<uint64_t>(page)));
   if (!RexGmProtect(page, 0x1000, REX_GM_READ, nullptr)) {
     std::fprintf(log, "could not watch the probe page\n");
     std::fclose(log);
@@ -1205,6 +1240,13 @@ extern "C" void RexSwitchNeonProbe(void) {
  * in. If it is ever split out, it has to go directly into the executable, like runtime_switch.cpp.
  */
 extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+  static std::atomic<uint32_t> seen{0};
+  const uint32_t n = seen.fetch_add(1, std::memory_order_relaxed);
+  if (n < 4) {
+    RexSwitchBootLogf("exception handler entered n=%u pc=0x%llx far=0x%llx esr=0x%x", n + 1,
+                      (unsigned long long)(ctx ? ctx->pc.x : 0),
+                      (unsigned long long)(ctx ? ctx->far.x : 0), ctx ? ctx->esr : 0);
+  }
   rex::arch::HandleSwitchException(ctx);
 }
 

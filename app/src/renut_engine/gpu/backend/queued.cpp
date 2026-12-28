@@ -324,9 +324,18 @@ constexpr u32 DeltaChunkOffset(u32 i) {
   return i < kDeltaHeadChunks ? i * kDeltaUnitBytes : kDeltaTailBegin + (i - kDeltaHeadChunks) * kDeltaUnitBytes;
 }
 constexpr u32 DeltaChunkSize(u32 i) {
+  // An index past the last chunk used to underflow the unsigned tail length and
+  // report 64 bytes, so DeviceForDraw copied past g_delta_device onto g_delta.
+  if (i >= kDeltaChunks)
+    return 0;
   return i < kDeltaHeadChunks ? kDeltaUnitBytes
                               : std::min(kDeltaUnitBytes, kDeltaTailBytes - (i - kDeltaHeadChunks) * kDeltaUnitBytes);
 }
+// Chunk bits CaptureDelta can set: 0 .. kDeltaChunks-1. kDeltaChunks is 77.
+constexpr uint64_t kDeltaChunkMask0 = ~uint64_t(0);
+constexpr uint64_t kDeltaChunkMask1 =
+    kDeltaChunks > 64 ? (uint64_t(1) << (kDeltaChunks - 64)) - 1 : 0;
+static_assert(kDeltaChunks == 77);
 
 // tw2de (2026-10-20, from sa2-nx, tw2de_renut_snapshot_deltas_narrow): the device bytes the render thread never reads from a draw's
 // device (DrawStateLocked and what it calls: the accessors of render/draw.cpp, textures.cpp, surfaces.cpp, the pipeline
@@ -474,6 +483,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     return capture.state.data();
   }
   if (capture.snapshot == SnapshotKind::Rebase) {
+    if (capture.state.size() < d3d::kDeviceSnapshotSize)
+      return g_delta_device;
     std::memcpy(g_delta_device, capture.state.data(), d3d::kDeviceSnapshotSize);
     g_chain_id = (uint64_t(1) << 63) | ++g_chain_count;  // its first draw compares every group
     g_chain_vs_dirty = g_chain_ps_dirty = ~uint64_t(0);
@@ -481,6 +492,8 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);  // a whole copy: every chunk
   } else {
     const u8 *from = capture.state.data();
+    if (capture.state.size() < sizeof(DeltaHeader))
+      return g_delta_device;
     DeltaHeader h;
     std::memcpy(&h, from, sizeof(h));
     from += sizeof(h);
@@ -491,24 +504,66 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.changed[1] = consecutive ? h.chunks[1] : ~uint64_t(0);
     g_chain_vs_dirty |= h.vs;
     g_chain_ps_dirty |= h.ps;
-    for (u32 word = 0; word < 2; ++word) {
-      for (uint64_t bits = h.chunks[word]; bits; bits &= bits - 1) {
-        const u32 i = word * 64 + u32(std::countr_zero(bits));
-        const u32 size = DeltaChunkSize(i);
-        // Whole chunks as a fixed-size copy, which stays inline.
-        if (size == kDeltaUnitBytes)
-          std::memcpy(g_delta_device + DeltaChunkOffset(i), from, kDeltaUnitBytes);
-        else
-          std::memcpy(g_delta_device + DeltaChunkOffset(i), from, size);
-        from += size;
+    // A header bit past chunk 76 is not a CaptureDelta chunk. Applying it
+    // wrote past the snapshot onto g_delta, whose first word is the mutex.
+    if ((h.chunks[0] & ~kDeltaChunkMask0) || (h.chunks[1] & ~kDeltaChunkMask1)) {
+      static bool logged_bad_chunk = false;
+      if (!logged_bad_chunk) {
+        logged_bad_chunk = true;
+        RGPU_WARN("Device snapshot delta: chunk bits {:016X} {:016X} past chunk {} dropped",
+                  h.chunks[0], h.chunks[1], kDeltaChunks - 1);
+      }
+      return g_delta_device;
+    } else {
+      const u8 *const payload_end = capture.state.data() + capture.state.size();
+      bool payload_ok = true;
+      for (u32 word = 0; word < 2 && payload_ok; ++word) {
+        for (uint64_t bits = h.chunks[word]; bits; bits &= bits - 1) {
+          const u32 i = word * 64 + u32(std::countr_zero(bits));
+          const u32 size = DeltaChunkSize(i);
+          const u32 at = DeltaChunkOffset(i);
+          if (!size || at + size > d3d::kDeviceSnapshotSize || from + size > payload_end) {
+            payload_ok = false;
+            break;
+          }
+          // Whole chunks as a fixed-size copy, which stays inline.
+          if (size == kDeltaUnitBytes)
+            std::memcpy(g_delta_device + at, from, kDeltaUnitBytes);
+          else
+            std::memcpy(g_delta_device + at, from, size);
+          from += size;
+        }
+      }
+      if (!payload_ok) {
+        static bool logged_short = false;
+        if (!logged_short) {
+          logged_short = true;
+          RGPU_WARN("Device snapshot delta: chunk payload ran past the capture");
+        }
+        return g_delta_device;
       }
     }
+    const u8 *const payload_end = capture.state.data() + capture.state.size();
     for (const auto [dirty, base] : {std::pair{h.vs, kDeltaVertexF}, std::pair{h.ps, kDeltaPixelF}}) {
+      bool groups_ok = true;
       ForEachGroupRun(dirty, [&](u32 first, u32 count) {
         const u32 bytes = count * kDeltaUnitBytes;
-        std::memcpy(g_delta_device + base + first * kDeltaUnitBytes, from, bytes);
+        const u32 at = base + first * kDeltaUnitBytes;
+        if (!groups_ok || at + bytes > d3d::kDeviceSnapshotSize || from + bytes > payload_end) {
+          groups_ok = false;
+          return;
+        }
+        std::memcpy(g_delta_device + at, from, bytes);
         from += bytes;
       });
+      if (!groups_ok) {
+        static bool logged_groups = false;
+        if (!logged_groups) {
+          logged_groups = true;
+          RGPU_WARN("Device snapshot delta: constant groups ran past the capture");
+        }
+        return g_delta_device;
+      }
     }
   }
   if (!capture.verify.empty()) {

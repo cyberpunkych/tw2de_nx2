@@ -584,10 +584,16 @@ void RunPrepass(const PrepassConfig &config, PrepassProgress &progress) {
     // tw2de (2026-11-10): newlib's heap, its whole size, what malloc took of it and what is in use (with 3
     // slots, the translations' slabs were refused: 35,000 times in 30 s, everything then from newlib under its lock).
     const auto heap_line = [&]() {
+#if defined(__SWITCH2__)
+      // libounce owns malloc. mallinfo and the newlib heap ends do not describe it.
+      return fmt::format("heap {} MB free of {} MB", uint64_t(heapGetFreeSize()) >> 20,
+                         uint64_t(heapGetTotalSize()) >> 20);
+#else
       const struct mallinfo mi = mallinfo();
       return fmt::format("heap {} MB, of it taken by malloc {} MB, in use {} MB, free in it {} MB",
                          uint64_t(fake_heap_end - fake_heap_start) >> 20, uint64_t(mi.arena) >> 20,
                          uint64_t(mi.uordblks) >> 20, uint64_t(mi.fordblks) >> 20);
+#endif
     };
     log(fmt::format("scan: {} slots of {} MB for the files' pieces; {}", slots_n, kSlotSize >> 20, heap_line()));
     std::vector<int> free_slots;
@@ -907,7 +913,10 @@ void RunPrepass(const PrepassConfig &config, PrepassProgress &progress) {
         waits.read += WaitTicks() - t0;
         uint64_t key = s.dkKey;
         if (ok && v) {
-          glsl = VariantSource(glsl, v->values);
+          const bool spirv = glsl.size() >= 4 &&
+              *reinterpret_cast<const uint32_t *>(glsl.data()) == 0x07230203u;
+          if (!spirv)
+            glsl = VariantSource(glsl, v->values);
           key = v->key;
         }
         if (ok) {

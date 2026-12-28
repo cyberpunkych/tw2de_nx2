@@ -10,6 +10,9 @@
  */
 
 #include <rex/filesystem/vfs.h>
+#if defined(__SWITCH2__)
+#include <rex/switch_boot_log.h>
+#endif
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/string.h>
@@ -18,9 +21,53 @@
 
 REXCVAR_DECLARE(bool, log_diagnostics);  // tw2de (2026-10-25): sdk/src/system/xobject.cpp
 
+#include <atomic>
+#include <cctype>
 #include <mutex>
 #include <string>
 #include <unordered_set>
+
+// TW2 Switch 2: config/WorldChoices.ini is opened when the main menu starts.
+// Scan-out reads this so the looping menu movie stops covering the menu.
+std::atomic<int> g_tw2de_menu_reached{0};
+// Diagnostic logs arm earlier: when the title movie ends, or when the game
+// frame returns after that movie. WorldChoices.ini still stops the overlay.
+std::atomic<int> g_tw2de_menu_diag_armed{0};
+
+extern "C" int Tw2deMenuReached() {
+  return g_tw2de_menu_reached.load(std::memory_order_relaxed);
+}
+
+extern "C" void Tw2deArmMenuDiag() {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return;
+#endif
+  g_tw2de_menu_diag_armed.store(1, std::memory_order_relaxed);
+}
+
+extern "C" int Tw2deMenuDiagArmed() {
+#if defined(__SWITCH2__)
+  if (!RexSwitch2DiagnosticsEnabled())
+    return 0;
+#endif
+  return g_tw2de_menu_diag_armed.load(std::memory_order_relaxed) ||
+         g_tw2de_menu_reached.load(std::memory_order_relaxed);
+}
+
+// 0 after the title movie ends, 1 after config/WorldChoices.ini opens.
+// The first diagnostic window is the title hold; the menu needs its own.
+extern "C" int Tw2deMenuDiagWindow() {
+  return g_tw2de_menu_reached.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+void NoteMenuPath(std::string_view path) {
+  std::string lower(path);
+  for (char &c : lower)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (lower.find("worldchoices") != std::string::npos)
+    g_tw2de_menu_reached.store(1, std::memory_order_relaxed);
+}
 
 namespace {
 // tw2de (2026-11-17): a path that resolves to no device is said the first time only. The game asks for some again and
@@ -121,11 +168,53 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
   return was_resolved;
 }
 
+namespace {
+// game:\data\gamesaves lives on the read-only game mount. Map it to the writable
+// user save device mounted by Runtime::SetupVfs.
+std::string RedirectGameSaves(std::string path) {
+  std::string lower = path;
+  for (char& c : lower) {
+    if (c == '/')
+      c = '\\';
+    else
+      c = char(std::tolower(static_cast<unsigned char>(c)));
+  }
+  constexpr std::string_view kMark = "\\data\\gamesaves";
+  const auto at = lower.find(kMark);
+  if (at == std::string::npos)
+    return path;
+  const std::string_view prefix(lower.data(), at);
+  const bool game_prefix = prefix == "game:" || prefix == "d:" ||
+                           prefix == "\\device\\harddisk0\\partition1";
+  if (!game_prefix)
+    return path;
+  std::string rest = path.substr(at + kMark.size());
+  for (char& c : rest) {
+    if (c == '/')
+      c = '\\';
+  }
+  if (!rest.empty() && rest.front() != '\\')
+    rest.insert(rest.begin(), '\\');
+  // Drop a trailing slash so the save root resolves as the device root.
+  while (rest.size() > 1 && rest.back() == '\\')
+    rest.pop_back();
+  if (rest == "\\")
+    rest.clear();
+  return std::string("tw2save:") + rest;
+}
+
+bool IsTw2SavePath(std::string_view path) {
+  return rex::string::utf8_starts_with_case(path, "tw2save:");
+}
+}  // namespace
+
 Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
+  NoteMenuPath(path);
   auto global_lock = global_critical_region_.Acquire();
 
   // Resolve relative paths
   auto normalized_path(rex::string::utf8_canonicalize_guest_path(path));
+  normalized_path = RedirectGameSaves(std::move(normalized_path));
 
   // Resolve symlinks.
   std::string resolved_path;
@@ -179,7 +268,9 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
 
 Entry* VirtualFileSystem::CreatePath(const std::string_view path, uint32_t attributes) {
   // Create all required directories recursively.
-  auto path_parts = rex::string::utf8_split_path(path);
+  const std::string redirected = RedirectGameSaves(std::string(path));
+  const std::string_view create_path = redirected;
+  auto path_parts = rex::string::utf8_split_path(create_path);
   if (path_parts.empty()) {
     return nullptr;
   }
@@ -220,6 +311,8 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
                                      FileDisposition creation_disposition, uint32_t desired_access,
                                      bool is_directory, bool is_non_directory, File** out_file,
                                      FileAction* out_action) {
+  const std::string redirected = root_entry ? std::string(path) : RedirectGameSaves(std::string(path));
+  const std::string_view open_path = redirected;
   // TODO(gibbed): should 'is_directory' remain as a bool or should it be
   // flipped to a generic FileAttributeFlags?
 
@@ -239,7 +332,7 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
   Entry* parent_entry = nullptr;
   Entry* entry = nullptr;
 
-  auto base_path = rex::string::utf8_find_base_guest_path(path);
+  auto base_path = rex::string::utf8_find_base_guest_path(open_path);
   if (!base_path.empty()) {
     parent_entry = !root_entry ? ResolvePath(base_path) : root_entry->ResolvePath(base_path);
     if (!parent_entry) {
@@ -247,10 +340,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
       return X_STATUS_NO_SUCH_FILE;
     }
 
-    auto file_name = rex::string::utf8_find_name_from_guest_path(path);
+    auto file_name = rex::string::utf8_find_name_from_guest_path(open_path);
     entry = parent_entry->GetChild(file_name);
   } else {
-    entry = !root_entry ? ResolvePath(path) : root_entry->GetChild(path);
+    entry = !root_entry ? ResolvePath(open_path) : root_entry->GetChild(open_path);
   }
 
   if (entry) {
@@ -290,10 +383,16 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
       }
       break;
     case FileDisposition::kCreate:
-      // Must not exist.
+      // Must not exist. The writable gamesaves mount creates its host folder
+      // at startup, so the game's FILE_CREATE of game:\data\gamesaves\ finds
+      // that directory already there. Open it instead of failing the create.
       if (entry) {
-        *out_action = FileAction::kExists;
-        return X_STATUS_OBJECT_NAME_COLLISION;
+        const bool save_dir = IsTw2SavePath(open_path) &&
+                              (entry->attributes() & kFileAttributeDirectory) && !is_non_directory;
+        if (!save_dir) {
+          *out_action = FileAction::kExists;
+          return X_STATUS_OBJECT_NAME_COLLISION;
+        }
       }
       break;
     default:
@@ -307,7 +406,7 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
   if (wants_write &&
       ((parent_entry && parent_entry->is_read_only()) || (entry && entry->is_read_only()))) {
     // Match Xenia behavior: downgrade to read access instead of failing.
-    REXFS_WARN("Attempted to open read-only file/dir for write: {}", path);
+    REXFS_WARN("Attempted to open read-only file/dir for write: {}", open_path);
     desired_access = FileAccess::kGenericRead | FileAccess::kFileReadData;
   }
 
@@ -320,6 +419,11 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
     // May need to delete, if it exists.
     switch (creation_disposition) {
       case FileDisposition::kCreate:
+        if (IsTw2SavePath(open_path) && (entry->attributes() & kFileAttributeDirectory) &&
+            !is_non_directory) {
+          *out_action = FileAction::kOpened;
+          break;
+        }
         // Shouldn't be possible to hit this.
         assert_always();
         return X_STATUS_ACCESS_DENIED;
@@ -351,7 +455,7 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
   }
   if (!entry) {
     // Create if needed (either new or as a replacement).
-    entry = CreatePath(path, !is_directory ? kFileAttributeNormal : kFileAttributeDirectory);
+    entry = CreatePath(open_path, !is_directory ? kFileAttributeNormal : kFileAttributeDirectory);
     if (!entry) {
       return X_STATUS_ACCESS_DENIED;
     }

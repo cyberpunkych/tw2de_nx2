@@ -32,6 +32,7 @@
 #include <thread>
 #include <chrono>
 
+#include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/lookahead.h"  // TW2 (2026-11-14, tw2de_lookahead)
@@ -109,6 +110,17 @@ int32_t ReportLocked() {
   if (!cmd)
     return -1;
   if (!g_pool) {
+    // Switch 2 draws with Vulkan. createQueryPool there is a timestamp pool, and
+    // Deko3DQueryReports reads a deko3d pool. Session 036 logged "no query pool"
+    // and the new-game load then waited on the occlusion sentinel.
+    if (!IsDeko3D()) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        RGPU_ERROR("[queries] occlusion samples are not counted on this backend");
+      }
+      return -1;
+    }
     if (plume::RenderDevice *device = Video::Device())
       g_pool = device->createQueryPool(kReports);
     g_reports = g_pool ? plume::Deko3DQueryReports(g_pool.get()) : nullptr;
@@ -227,6 +239,20 @@ extern "C" REX_FUNC(sub_82D110B0) {
       if (auto it = g_excluded.find(query); it != g_excluded.end()) {
         excluded = std::move(it->second);
         g_excluded.erase(it);
+      }
+      // GetData stays S_FALSE while the block still holds 0xFFFFFEED. A report
+      // that cannot be recorded never replaces that sentinel, and the new-game
+      // load waits. Finish the query as visible so the wait ends.
+      if (index < 0) {
+        constexpr uint32_t kVisible = 0x00FFFFFFu;
+        for (size_t b = 0; b < blocks.size(); b++) {
+          if (u8 *block = GuestPtr<u8>(blocks[b])) {
+            std::memset(block, 0, 0x40);
+            if (b == 0)
+              std::memcpy(block + 0x10, &kVisible, 4);
+          }
+        }
+        return;
       }
       g_pending.push_back({query, std::move(blocks), begin, index, std::move(excluded)});
     });

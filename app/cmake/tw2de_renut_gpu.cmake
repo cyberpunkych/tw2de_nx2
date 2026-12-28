@@ -28,16 +28,20 @@ function(tw2de_renut_shader_cache TARGET)
     set(_hdr_cpp "${CMAKE_BINARY_DIR}/nx_shaders/xr_glsl_header.cpp")
     set(XR_HEADER "${_xr}/shader_common_glsl.h")
     file(SIZE "${XR_HEADER}" XR_SIZE)
+    set(XR_VK_HEADER "${_xr}/shader_common_vk_glsl.h")
+    file(SIZE "${XR_VK_HEADER}" XR_VK_SIZE)
     # tw2de (2026-11-08): the text's hash in the generated file too, so it changes (and is compiled again) whenever
     # the header does: .incbin is not a dependency the compiler reports, and an edit of the same size left the old text
     # in the NRO (the dynamic resolution's g_DrsStep at 1352 instead of 1356).
     file(SHA1 "${XR_HEADER}" XR_SHA1)
     configure_file("${_nxs}/xr_glsl_header.cpp.in" "${_hdr_cpp}" @ONLY)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_xr}/shader_common_glsl.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_xr}/shader_common_vk_glsl.h")
     target_sources(${TARGET} PRIVATE
         "${_hdr_cpp}"
         "${_xr}/shader_recompiler.cpp"
         "${_nxs}/xenos_glsl.cpp"
+        "${_nxs}/glsl_spirv.cpp"
         "${_nxs}/shader_scan.cpp"
         "${_nxs}/shader_store.cpp"
         "${_nxs}/container_cache.cpp"
@@ -58,11 +62,40 @@ function(tw2de_renut_shader_cache TARGET)
         "${CMAKE_SOURCE_DIR}/thirdparty/uam"
         "${REXSDK_DIR}/thirdparty/stb")
     target_compile_definitions(${TARGET} PRIVATE RENUT_SHADER_STORE)
+    if(NINTENDO_SWITCH2)
+        set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+        set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+        set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+        set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+        set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+        set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+        # glslang selects OSDependent from WIN32/UNIX. The ounce toolchain is neither.
+        if(NOT TARGET OSDependent)
+            add_library(OSDependent STATIC
+                "${CMAKE_SOURCE_DIR}/thirdparty/glslang/glslang/OSDependent/Unix/ossource.cpp")
+            target_include_directories(OSDependent PRIVATE
+                "${CMAKE_SOURCE_DIR}/thirdparty/glslang/glslang/OSDependent/Unix"
+                "${CMAKE_SOURCE_DIR}/thirdparty/glslang")
+            set_target_properties(OSDependent PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        endif()
+        if(NOT TARGET glslang)
+            add_subdirectory("${CMAKE_SOURCE_DIR}/thirdparty/glslang" "${CMAKE_BINARY_DIR}/glslang")
+        endif()
+        target_include_directories(${TARGET} PRIVATE
+            "${CMAKE_SOURCE_DIR}/thirdparty/glslang"
+            "${CMAKE_SOURCE_DIR}/thirdparty/glslang/glslang/Include"
+            "${CMAKE_SOURCE_DIR}/thirdparty/glslang/glslang/Public")
+        target_link_libraries(${TARGET} PRIVATE glslang SPIRV glslang-default-resource-limits OSDependent)
+    endif()
     # The pre-pass's compile threads allocate from slabs of their own (nx_shaders/thread_alloc.cpp): newlib's
     # malloc, which has one lock for the process, is wrapped in the executable's link.
     target_link_options(${TARGET} INTERFACE
         "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=pthread_mutex_lock,--wrap=__malloc_lock,--wrap=_malloc_r,--wrap=_free_r,--wrap=_realloc_r,--wrap=_calloc_r,--wrap=_memalign_r")
-    target_link_libraries(${TARGET} PRIVATE "${DEVKITPRO}/portlibs/switch/lib/libz.a")
+    if(NINTENDO_SWITCH2 AND EXISTS "${DEVKITPRO}/portlibs/switch2/lib/libz.a")
+        target_link_libraries(${TARGET} PRIVATE "${DEVKITPRO}/portlibs/switch2/lib/libz.a")
+    else()
+        target_link_libraries(${TARGET} PRIVATE "${DEVKITPRO}/portlibs/switch/lib/libz.a")
+    endif()
 endfunction()
 
 include("${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/gpu.cmake")
@@ -91,8 +124,11 @@ if(COMMAND rexglue_apply_target_settings)
     rexglue_apply_target_settings(tw2de_renut_gpu)
 endif()
 renut_gpu_setup(tw2de_renut_gpu)
-# tw2de (2026-10-20): no Vulkan driver: Renut always boots on deko3d (tw2de_renut_select.cpp, backend.cpp
-# ResolveBackend).
-target_compile_definitions(tw2de_renut_gpu PRIVATE TW2DE_SWITCH_NO_VULKAN=1)
+# Switch 1 has no Vulkan driver, so Renut boots on deko3d. Switch 2 uses OunceVK.
+if(NINTENDO_SWITCH2)
+    target_compile_definitions(tw2de_renut_gpu PRIVATE TW2DE_SWITCH_NO_VULKAN=0)
+else()
+    target_compile_definitions(tw2de_renut_gpu PRIVATE TW2DE_SWITCH_NO_VULKAN=1)
+endif()
 target_link_libraries(tw2de PRIVATE tw2de_renut_gpu)
 target_compile_definitions(tw2de PRIVATE TW2DE_RENUT_RENDERER=1)

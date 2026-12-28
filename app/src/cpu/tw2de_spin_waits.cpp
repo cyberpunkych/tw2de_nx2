@@ -8,6 +8,7 @@
 // Switch's three cores) while the threads that would move the counter waited for a core. The same wait, natively,
 // with a yield between reads (std::this_thread::yield: other threads of the same priority on the core run first).
 // tw2de_spin_yield off: the game's own loop.
+#include <rex/system/guest_fold.h>
 #include <rex/cvar.h>
 #include <rex/hook.h>
 
@@ -25,7 +26,7 @@ REX_EXTERN(__imp__sub_82FD4BF8);
 
 namespace {
 int32_t Load(const uint8_t *base, uint32_t va) {
-  const uint32_t w = reinterpret_cast<const std::atomic<uint32_t> *>(base + va)->load(std::memory_order_acquire);
+  const uint32_t w = reinterpret_cast<const std::atomic<uint32_t> *>(rex::memory::GuestHookPtr(base, va))->load(std::memory_order_acquire);
   return int32_t(__builtin_bswap32(w));
 }
 }  // namespace

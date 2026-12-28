@@ -18,6 +18,10 @@ uint32_t GameVblanks();
 // The swapchain's interval (refreshes an image is shown for): tw2de_frame_interval; 0 (no wait) with renut_vsync off.
 uint32_t SwapInterval(bool vsync);
 
+// Vulkan's default swapchain only supports vsync on/off. Enforce longer intervals
+// on the game thread after submitting the current frame.
+void LimitVulkanGameFrame();
+
 // A prerendered movie (.wmp) is open (the SDK counts its file objects).
 bool MoviePlaying();
 

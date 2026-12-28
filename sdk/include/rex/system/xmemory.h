@@ -19,6 +19,7 @@
 
 #include <rex/memory/utils.h>
 #include <rex/ppc/func.h>  // PPCFunc type
+#include <rex/system/guest_fold.h>
 #include <rex/system/mmio_handler.h>
 #include <rex/thread/mutex.h>
 
@@ -55,7 +56,11 @@ namespace rex::memory {
 /// Same raw arithmetic as recompiled code; no Memory* or heap lookup needed.
 template <typename T = u8*>
 inline T GuestPtr(u8* base, u32 guest_address) noexcept {
+#if REX_PLATFORM_SWITCH
+  return reinterpret_cast<T>(base + GuestFoldOffset(guest_address));
+#else
   return reinterpret_cast<T>(base + guest_address + detail::PhysicalHostOffset(guest_address));
+#endif
 }
 
 class Memory;
@@ -97,7 +102,25 @@ inline void MarkStoreCardsHost(const void* host, size_t length) noexcept {
   if (offset >= 0x100000000ull) return;
   u32 guest = u32(offset);
   if (detail::PhysicalHostOffset(guest) && guest >= 0xE0001000u) guest -= 0x1000u;
-  MarkStoreCards(guest, length > 0xFFFFFFFFull ? 0xFFFFFFFFu : u32(length));  // (counted on the PC)
+  const u32 span = length > 0xFFFFFFFFull ? 0xFFFFFFFFu : u32(length);
+  MarkStoreCards(guest, span);  // (counted on the PC)
+#if REX_PLATFORM_SWITCH
+  // A folded host pointer names the canonical page. The cards are indexed by the
+  // guest address the store used, so every mirror of that page is marked too.
+  if (guest >= 0x80000000u && guest < 0x90000000u) {
+    MarkStoreCards(guest + 0x10000000u, span);
+  } else if (guest >= 0xA0000000u && guest < 0xC0001000u) {
+    const u32 physical = guest - 0xA0000000u;
+    if (physical < 0x01000000u) {
+      MarkStoreCards(0x7F000000u + physical, span);
+    }
+    MarkStoreCards(0xA0000000u + physical, span);
+    MarkStoreCards(0xC0000000u + physical, span);
+    if (physical >= 0x1000u) {
+      MarkStoreCards(0xE0000000u + (physical - 0x1000u), span);
+    }
+  }
+#endif
 }
 
 enum SystemHeapFlag : uint32_t {
@@ -191,9 +214,34 @@ class BaseHeap {
   // (not including membase).
   uint32_t host_address_offset() const { return host_address_offset_; }
 
+  // Host address of heap byte 0, before host_address_offset. Page indices that
+  // already include that offset are added to this base.
+  inline uint8_t* HostHeapBase() const {
+#if REX_PLATFORM_SWITCH
+    if (heap_type_ == HeapType::kGuestPhysical && heap_base_ == 0) {
+      return membase_;
+    }
+    return membase_ + GuestFoldOffset(heap_base_);
+#else
+    return membase_ + heap_base_;
+#endif
+  }
+
+  inline uint8_t* HostByte(size_t relative_address) const {
+    const size_t relative = host_address_offset_ + relative_address;
+#if REX_PLATFORM_SWITCH
+    if (heap_type_ == HeapType::kGuestPhysical && heap_base_ == 0) {
+      return membase_ + relative;
+    }
+    return membase_ + GuestFoldOffset(heap_base_ + static_cast<uint32_t>(relative));
+#else
+    return membase_ + heap_base_ + relative;
+#endif
+  }
+
   template <typename T = uint8_t*>
   inline T TranslateRelative(size_t relative_address) const {
-    return reinterpret_cast<T>(membase_ + heap_base_ + host_address_offset_ + relative_address);
+    return reinterpret_cast<T>(HostByte(relative_address));
   }
 
   // Disposes and decommits all memory and clears the page table.
@@ -433,11 +481,13 @@ class Memory {
     }
     return reinterpret_cast<T>(host_address);
 #else
-    // sa2-nx (2026-10-12): no heap has a host offset on this platform (detail::PhysicalHostOffset, the constant the
-    // recompiled code adds for the same translation, is 0; PhysicalHeap::Initialize checks that every heap agrees
-    // with it). So this is the plain sum, without the out-of-line heap lookup every kernel call that takes a
-    // pointer paid for (318 call sites in the runtime).
+    // Switch 2: one arena, aliases folded onto it. Other non-Windows platforms keep
+    // the plain sum: no heap has a host offset there (detail::PhysicalHostOffset is 0).
+#if REX_PLATFORM_SWITCH
+    return reinterpret_cast<T>(virtual_membase_ + GuestFoldOffset(guest_address));
+#else
     return reinterpret_cast<T>(virtual_membase_ + guest_address);
+#endif
 #endif
   }
 

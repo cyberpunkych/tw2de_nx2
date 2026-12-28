@@ -52,6 +52,7 @@
 #include <switch.h>
 
 #include "rex/ui/switch_saltynx.h"
+#include <rex/switch_boot_log.h>
 
 extern "C" {
 void _start(void);
@@ -1239,6 +1240,7 @@ void StartStallWatchdog() {
 
 /* Priority 102: after switch_crash_hooks.c, before the SDK. */
 __attribute__((constructor(102))) void StartProfiler() {
+  RexSwitchBootLog("constructor 102: profiler start");
   g_base = reinterpret_cast<u64>(&_start);
   MemoryInfo mi;
   u32 page_info = 0;
@@ -1248,6 +1250,13 @@ __attribute__((constructor(102))) void StartProfiler() {
   }
   Register(envGetMainThreadHandle());
   std::strncpy(g_slots[0].name, "main (UI)", sizeof(g_slots[0].name) - 1);
+#if defined(__SWITCH2__)
+  // Switch 2 diagnostic boot stopped here: this constructor starts a 0x2A thread
+  // that immediately talks to SaltyNX (Switch 1 named ports and shared memory)
+  // and then a stall watchdog that uses fsdev/fs IPC. Neither belongs on Switch 2,
+  // and the process never reached "profiler ready" or constructor 103.
+  RexSwitchBootLog("constructor 102: profiler skipped on Switch 2");
+#else
   // 0x2A: above everything in the game (audio runs at 0x2B), so the samples
   // are taken on time. It sleeps almost all the time.
   if (R_SUCCEEDED(__real_threadCreate(&g_thread, ProfilerMain, nullptr, nullptr, 0x10000, 0x2A,
@@ -1255,6 +1264,8 @@ __attribute__((constructor(102))) void StartProfiler() {
     threadStart(&g_thread);
   }
   StartStallWatchdog();
+#endif
+  RexSwitchBootLog("constructor 102: profiler ready");
 }
 
 }  // namespace

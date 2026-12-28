@@ -29,6 +29,7 @@
 //
 // 3. Where it is kept: camera_speed_x / camera_speed_y in tw2de_settings.ini (the boot menu's file; its own Camera
 //    speed row is gone), written about a second after the last step.
+#include <rex/system/guest_fold.h>
 #include "cpu/tw2de_switch_ui_core.h"                           // the rows' ids, the value call's name
 #include "renut_engine/gpu/nx_shaders/boot_menu_switch.h"      // SaveCameraSpeed
 
@@ -122,13 +123,13 @@ extern "C" REX_FUNC(sub_82E7A208) {
   const int percent_x = std::max(Percent(0), kLowestPercent), percent_y = std::max(Percent(1), kLowestPercent);
   if ((percent_x >= 100 && percent_y >= 100) || !game || !list)
     return;
-  const uint32_t events = Be32(base + list), count = Be32(base + list + 4);
-  const uint32_t name_x = Be32(base + kNameAxisRightX), name_y = Be32(base + kNameAxisRightY);
+  const uint32_t events = Be32(rex::memory::GuestHookPtr(base, list)), count = Be32(rex::memory::GuestHookPtr(base, list + 4));
+  const uint32_t name_x = Be32(rex::memory::GuestHookPtr(base, kNameAxisRightX)), name_y = Be32(rex::memory::GuestHookPtr(base, kNameAxisRightY));
   for (uint32_t i = 0; i < count; ++i) {
-    const uint32_t name = Be32(base + events + i * 8), value = Be32(base + events + i * 8 + 4);
+    const uint32_t name = Be32(rex::memory::GuestHookPtr(base, events + i * 8)), value = Be32(rex::memory::GuestHookPtr(base, events + i * 8 + 4));
     const uint32_t field = name == name_x ? kCameraHorizontal : name == name_y ? kCameraVertical : 0;
     // Only a value the game has just kept (with a pad): the same bits in the field.
-    if (!field || Be32(base + game + field) != value)
+    if (!field || Be32(rex::memory::GuestHookPtr(base, game + field)) != value)
       continue;
     float f;
     std::memcpy(&f, &value, 4);
@@ -136,18 +137,18 @@ extern "C" REX_FUNC(sub_82E7A208) {
     uint32_t bits;
     std::memcpy(&bits, &f, 4);
     bits = __builtin_bswap32(bits);
-    std::memcpy(base + game + field, &bits, 4);
+    std::memcpy(rex::memory::GuestHookPtr(base, game + field), &bits, 4);
   }
 }
 
 extern "C" REX_FUNC(sub_82E8A138) {
-  const uint32_t name_at = ctx.r4.u32 ? Be32(base + ctx.r4.u32) : 0, arguments = ctx.r5.u32, result = ctx.r6.u32;
+  const uint32_t name_at = ctx.r4.u32 ? Be32(rex::memory::GuestHookPtr(base, ctx.r4.u32)) : 0, arguments = ctx.r5.u32, result = ctx.r6.u32;
   if (name_at && arguments) {
-    const uint8_t *name = base + name_at;
-    const uint32_t count = Be32(base + arguments + 4), values = Be32(base + arguments + 8);
+    const uint8_t *name = rex::memory::GuestHookPtr(base, name_at);
+    const uint32_t count = Be32(rex::memory::GuestHookPtr(base, arguments + 4)), values = Be32(rex::memory::GuestHookPtr(base, arguments + 8));
     double first = 0.0, second = 0.0;
     if (NameIs(name, tw2de::switch_ui::kCameraValueCall)) {
-      const int axis = count >= 1 && values && Number(base + values, first) && first >= 0.5 ? 1 : 0;
+      const int axis = count >= 1 && values && Number(rex::memory::GuestHookPtr(base, values), first) && first >= 0.5 ? 1 : 0;
       if (result) {
         ctx.r3.u64 = result;
         ctx.f1.f64 = double(Percent(axis)) * 0.01;
@@ -155,9 +156,9 @@ extern "C" REX_FUNC(sub_82E8A138) {
       }
       return;
     }
-    if (count == 2 && values && NameIs(name, "ItemChanged") && Number(base + values, first) &&
+    if (count == 2 && values && NameIs(name, "ItemChanged") && Number(rex::memory::GuestHookPtr(base, values), first) &&
         (int(first) == tw2de::switch_ui::kCameraItemX || int(first) == tw2de::switch_ui::kCameraItemY) &&
-        Number(base + values + 16, second)) {
+        Number(rex::memory::GuestHookPtr(base, values + 16), second)) {
       const int axis = int(first) == tw2de::switch_ui::kCameraItemY ? 1 : 0;
       const int percent = std::clamp(int(std::lround(second * 100.0)), 0, 100);
       if (g_percent[axis].exchange(percent, std::memory_order_relaxed) != percent) {

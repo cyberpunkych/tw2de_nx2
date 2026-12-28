@@ -28,6 +28,8 @@
 
 #include <switch.h>
 
+#include <rex/switch_boot_log.h>
+
 /* Filled in by libnx (argv.c), which does not declare them in its headers. */
 extern int __system_argc;
 extern char** __system_argv;
@@ -71,12 +73,15 @@ static void RexSwitchInitLogDir(void) {
 void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump* ctx, u64 stack, u64 pc);
 
 void abort(void) {
+    RexSwitchBootLog("abort() entered");
     RexSwitchCrashLog("abort()", NULL, (u64)__builtin_frame_address(0),
                       (u64)__builtin_return_address(0));
+    RexSwitchBootLog("abort() crash log written, calling diagAbortWithResult");
     diagAbortWithResult(MAKERESULT(Module_Libnx, 101));
 }
 
 static void RexSwitchExitHook(void) {
+    RexSwitchBootLog("exit() outside an orderly shutdown");
     RexSwitchCrashLog("exit() outside an orderly shutdown", NULL, (u64)__builtin_frame_address(0),
                       (u64)__builtin_return_address(0));
     diagAbortWithResult(MAKERESULT(Module_Libnx, 103));
@@ -89,6 +94,7 @@ static void RexSwitchExitHook(void) {
  */
 __attribute__((constructor(101)))
 static void RexSwitchCrashHooksInit(void) {
+    RexSwitchBootLog("constructor 101: crash hooks start");
     RexSwitchInitLogDir();
     char path[FS_MAX_PATH];
     snprintf(path, sizeof(path), "%srex_stderr.log", g_rex_log_dir);
@@ -96,4 +102,7 @@ static void RexSwitchCrashHooksInit(void) {
         setvbuf(stderr, NULL, _IONBF, 0);
     }
     atexit(RexSwitchExitHook);
+    RexSwitchBootLogf("constructor 101: crash hooks ready, argv0=%s log_dir=%s applet=%d",
+                      (__system_argc > 0 && __system_argv && __system_argv[0]) ? __system_argv[0] : "(none)",
+                      g_rex_log_dir, (int)appletGetAppletType());
 }

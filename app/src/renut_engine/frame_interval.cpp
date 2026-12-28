@@ -21,6 +21,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <thread>
+#include "renut_engine/perf/frame_stats.h"
+
+REXCVAR_DECLARE(bool, renut_vsync);
 
 // TW2 (2026-11-14): 1-4, default 2 (was 0-4, 0 = "the game's lock": PaceSwap in device.cpp held each Swap to the
 // presentation interval the game asked D3D for, as the Xbox 360's GPU did). TW2 has no limiter in its engine
@@ -115,6 +120,43 @@ uint32_t SwapInterval(bool vsync) {
   // higher CPU clock made it worse). Checked on the console: frame pacing even at the higher CPU clock.
   // TW2 (2026-11-14): this is the frame limiter (no game lock, no PaceSwap). renut_vsync off: no wait at all.
   return vsync ? uint32_t(Setting()) : 0u;
+}
+
+void LimitVulkanGameFrame() {
+  using Clock = std::chrono::steady_clock;
+  static std::mutex mutex;
+  static Clock::time_point deadline{};
+  static uint32_t previous = 0;
+  std::lock_guard lock(mutex);
+  const uint32_t interval = SwapInterval(REXCVAR_GET(renut_vsync));
+  if (interval <= 1 || MoviePlaying()) {
+    deadline = {};
+    previous = 0;
+    return;
+  }
+  uint64_t refresh = display_sync::RefreshPeriodNs();
+  if (!refresh)
+    refresh = 16'666'667;
+  const auto period = std::chrono::nanoseconds(refresh * interval);
+  const auto start = Clock::now();
+  if (previous != interval || deadline == Clock::time_point{}) {
+    previous = interval;
+    deadline = start;
+    REXLOG_INFO("[interval] Vulkan software limiter: {} FPS", 60 / interval);
+    return;
+  }
+  const auto target = deadline + period;
+  if (start < target) {
+    std::this_thread::sleep_until(target);
+    renut::frame_stats::OnGameThreadWait(
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    deadline = target;
+  } else if (start - target < std::chrono::milliseconds(2)) {
+    deadline = target;
+  } else {
+    // Start the next frame immediately after a slow one, without catch-up bursts.
+    deadline = start;
+  }
 }
 
 namespace {
