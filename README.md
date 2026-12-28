@@ -1,11 +1,19 @@
 # TW2DE NX
-Static Recompilation of The Witcher 2: Definitive Edition 0.0.1.2 for Nintendo Switch
+Static Recompilation of The Witcher 2: Definitive Edition 0.0.1.2 for Nintendo Switch and Nintendo Switch 2
 
-No game files are in this repository. Tested tutorial, prologue and beginning of first act.
+No game files are in this repository or its releases. You need your own copy of the Xbox 360 game and its title update.
+
+This port is based on [recomp-nx/tw2de_nx](https://github.com/recomp-nx/tw2de_nx). The original Switch version uses deko3d; the Switch 2 version uses Vulkan through OunceVK. Use the build made for your console.
+
+- [Nintendo Switch 2](#nintendo-switch-2)
+- [Original Nintendo Switch](#original-nintendo-switch)
+- [Startup menu, language, and controls](#startup-menu-language-and-controls)
+
+Tested tutorial, prologue and beginning of first act.
 
 If you want to contribute, you can send me `tw2de_variants.txt` and `pipeline_list.txt` from `tw2de_nx/shaders` folder after playing some part of game, the best would be if you would send it after finishing whole game.
 
-Game was confirmed fully playable: https://github.com/recomp-nx/tw2de_nx/issues/6#issuecomment-7048168547
+The original Switch version was confirmed fully playable: https://github.com/recomp-nx/tw2de_nx/issues/6#issuecomment-7048168547
 
 ## Additions over the Xbox 360 release
 
@@ -33,7 +41,7 @@ Additional improvements:
 
 ## Performance
 
-With the default settings and clocks of 1020 MHz (CPU), 460 MHz (GPU) and 1331 MHz (RAM), the tutorial's dock runs at 30 FPS in handheld / TV 720p. It is recommended though to use higher clocks for getting locked 30 FPS experience.
+Original Nintendo Switch: with the default settings and clocks of 1020 MHz (CPU), 460 MHz (GPU) and 1331 MHz (RAM), the tutorial's dock runs at 30 FPS in handheld / TV 720p. It is recommended though to use higher clocks for getting locked 30 FPS experience.
 
 ## Required game files
 
@@ -42,6 +50,108 @@ The Xbox 360 release with Title ID `4E4D0855` and Media ID `6FEB834A`, with titl
 This release has audio in English, German and French, and subtitles in English, German, French, Spanish, Italian and Polish. You can add more languages from other Xbox 360 releases. More below.
 
 Skip to "Game data" section if you downloaded NRO from Releases.
+
+## Nintendo Switch 2
+
+### Requirements
+
+- A Nintendo Switch 2 with homebrew support, such as kaiHEN, and a homebrew launcher that runs NRO files in full application mode.
+- An SD card with enough space for both discs of your own Xbox 360 copy of The Witcher 2 and title update 1 (see [Required game files](#required-game-files)).
+- The Switch 2 NRO from [Releases](https://github.com/cyberpunkych/tw2de_nx2/releases), or a build made with the Switch 2 instructions below.
+
+Game files are not included in the repository or in releases. The NRO needs the game data extracted from your own copy.
+
+### Installation
+
+1. Copy the Switch 2 NRO to `/switch/tw2de.nro` on the SD card.
+2. Copy the game data from both discs and the title update into `/switch/tw2de_nx/assets/`, following [Game data](#game-data).
+3. Copy `pipeline_list_release.txt` and `tw2de_variants_release.txt` from the repository's `shaders/` folder (also attached to the release) into `/switch/shaders/`.
+4. Launch `/switch/tw2de.nro` from your homebrew launcher in full application mode. The first start opens the settings menu and compiles the game's shaders.
+
+```text
+/switch/
+├── tw2de.nro
+├── shaders/
+│   ├── pipeline_list_release.txt
+│   └── tw2de_variants_release.txt
+└── tw2de_nx/
+    ├── assets/
+    │   ├── default.xex
+    │   ├── default.xexp
+    │   └── Data/
+    └── User/
+```
+
+Settings are saved in `/switch/tw2de_settings.ini`, next to the NRO. Saves and achievements are stored in `/switch/tw2de_nx/User/`. Keep that folder when updating the NRO.
+
+On Switch 2, 1280x720 with FXAA was tested in handheld mode. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
+
+Known Switch 2 issue: some textures, including hair, a tent wall, and clothing, show duplicate images. These duplicates are present in the game's source textures.
+
+### Building for Switch 2
+
+Use a Switch 2 development environment with libounce, OunceVK, CMake, Ninja, Python 3, glslangValidator, and SPIRV-Tools. The commands below run in Linux from the repository root after loading the Switch 2 environment (`source "$DEVKITPRO/switch2vars.sh"`).
+
+1. Build the host `rexglue` code generator from `sdk/` with Clang 20, or use the one produced by the original Switch build.
+2. Put your `default.xex` and `default.xexp` into `app/assets/` and generate the game code:
+
+```bash
+(cd app && ../sdk/out/host/rexglue codegen tw2de_manifest.toml)
+python3 tools/post_codegen_switch.py --gen app/generated/default
+```
+
+The generated code is derived from the game and must stay local.
+
+3. Build the SDK and the Switch 2 NRO:
+
+```bash
+cmake -S sdk -B build-switch2-sdk -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/tools/switch/cmake/switch2-ounce.cmake" \
+  -DCMAKE_BUILD_TYPE=Release -DDEVKITPRO="$DEVKITPRO"
+cmake --build build-switch2-sdk -j
+
+cmake -S app -B build-switch2-app -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/tools/switch/cmake/switch2-ounce.cmake" \
+  -DCMAKE_BUILD_TYPE=Release -DDEVKITPRO="$DEVKITPRO" \
+  -DREXSDK_DIR="$PWD/sdk"
+cmake --build build-switch2-app -j
+```
+
+The result is `build-switch2-app/tw2de.nro`.
+
+## Startup menu, language, and controls
+
+These instructions apply to both the original Nintendo Switch and Nintendo Switch 2 unless noted otherwise.
+
+The settings menu opens automatically on the first start. To open it again, hold **A** while launching the homebrew.
+
+| Button | Startup menu action |
+| --- | --- |
+| Up / Down (D-pad or left stick) | Select an option |
+| A | Open the selected submenu or start the game when **Start the game** is selected |
+| Left / Right | Change the selected value |
+| B | Return from a submenu |
+| + | Save settings and start the game |
+
+### Language
+
+Choose the game's language in the **Language** row. The menu lists only languages whose text files are installed. On the first start, it selects the console's language if that language is available.
+
+To add a language, copy its `.w2strings` file from an Xbox 360 release to `/switch/tw2de_nx/assets/Data/`. For Russian, copy `ru0.w2strings` and then select **Русский**. For additional audio, copy the matching `.w2speech` file to the same folder. PC language files are incompatible because of their byte order. Language packs can also be placed in `/switch/tw2de_nx/lang/`. Language files are not included.
+
+### Controls
+
+Use a Joy-Con pair or a Pro Controller. The left stick moves the character and the right stick controls the camera. Camera speed can be adjusted in the game's own Control options.
+
+By default, the face buttons follow the letters printed on the Nintendo controller. Set **Xbox controller layout** to **Yes** in the startup menu to map them by position, as on an Xbox controller: the bottom button (**B** on a Nintendo controller) then acts as Xbox **A**. The game's button prompts follow the selected layout.
+
+### FPS overlay
+
+On Nintendo Switch 2, the game displays an FPS counter and a frame-time graph. It is enabled by default. To turn it off or on, open the startup menu and use Left / Right to change **FPS counter and graph** (**Счётчик FPS и график** in Russian). The choice is saved for later starts. The original Switch build does not include this overlay.
+
+## Original Nintendo Switch
+
+The following tools and build instructions are for the original Nintendo Switch. Copy the resulting `tw2de_nx` folder to `/switch/tw2de_nx/` and launch its NRO in full application mode. Shader lists go in `/switch/tw2de_nx/shaders/`, game data in `/switch/tw2de_nx/assets/`, and saves in `/switch/tw2de_nx/User/`.
 
 ## Tools (Windows)
 ```
