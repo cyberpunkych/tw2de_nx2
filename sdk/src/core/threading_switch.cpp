@@ -325,14 +325,29 @@ bool RexSwitchSetCurrentThreadCore(int core) {
  * thread does not get to run. That is why it sits behind a cvar that is off by default and is
  * checked in the log. See docs/platform-notes.md (Threads).
  */
+extern "C" bool RexTw2deSixCore();
+
+// Cores 0-2 unless tw2de_six_core is on, and never a core outside this process's mask.
+static u64 Tw2deAllowedCoreMask(unsigned long long mask) {
+  u64 allowed = RexTw2deSixCore() ? 0x3Full : 0x7ull;
+  u64 process_mask = 0;
+  if (R_SUCCEEDED(svcGetInfo(&process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) && process_mask)
+    allowed &= process_mask;
+  return u64(mask) & allowed;
+}
+
 // tw2de (2026-10-20, from sa2-nx): the core layout's mask setters (RexSetGuestThreadCoreLayout, xthread.cpp).
 bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long long mask) {
   pthread_t thread;
   static_assert(sizeof(thread) == sizeof(native_handle));
   std::memcpy(&thread, &native_handle, sizeof(thread));
   const RexSwitchHandle h = RexSwitchHandleFor(thread);
-  const u64 m = u64(mask) & 0x7;
-  if (h == REX_SWITCH_INVALID_HANDLE || m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) return false;
+  u64 m = Tw2deAllowedCoreMask(mask);
+  if (h == REX_SWITCH_INVALID_HANDLE || m == 0 || preferred < 0) return false;
+  if (!(m & (u64(1) << preferred))) {
+    if (!RexTw2deSixCore()) return false;
+    preferred = 63 - __builtin_clzll(m);
+  }
   return R_SUCCEEDED(svcSetThreadCoreMask(h, preferred, m));
 }
 
@@ -348,9 +363,13 @@ bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
     }
     h = CUR_THREAD_HANDLE;
   }
-  const u64 m = u64(mask) & 0x7;  // the process's three cores
-  if (m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) {
+  const u64 m = Tw2deAllowedCoreMask(mask);
+  if (m == 0 || preferred < 0) {
     return false;
+  }
+  if (!(m & (u64(1) << preferred))) {
+    if (!RexTw2deSixCore()) return false;
+    preferred = 63 - __builtin_clzll(m);
   }
   return R_SUCCEEDED(svcSetThreadCoreMask(h, preferred, m));
 }

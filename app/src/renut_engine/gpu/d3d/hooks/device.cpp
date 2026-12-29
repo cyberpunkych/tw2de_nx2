@@ -80,6 +80,7 @@ void FnxfXiiiLrDumpThreadStacks();  // src/tw2de_stall_dump.cpp
 // tw2de (2026-10-20, from sa2-nx): the SDK's Switch core layout (sdk/src/system/xthread.cpp).
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred);
 extern "C" bool RexGuestLayoutCallerIsMain();  // tw2de (2026-10-24)
+extern "C" bool RexTw2deSixCore();
 
 // tw2de (2026-10-20, from sa2-nx's sa2_renut_core_layout): see D3DDevice_Swap_hook.
 // TW2 (2026-11-12): the cores the other guest threads may run on (tw2de_renut_core_layout): 6 = cores 1-2 (as
@@ -1701,10 +1702,14 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     core_layout_done = true;
 #if REX_PLATFORM_SWITCH
     if (REXCVAR_GET(tw2de_renut_core_layout)) {
-      const uint32_t moved = RexSetGuestThreadCoreLayout(0, uint32_t(REXCVAR_GET(tw2de_core_layout_others_mask)) & 7u, 2);
+      // tw2de_six_core: the other guest threads on cores 2-5, core 5 first (the render thread has core 3 and the
+      // compile threads core 4). Core 1 is the audio threads'.
+      const bool six = RexTw2deSixCore();
+      const uint32_t others = six ? 0x3Cu : uint32_t(REXCVAR_GET(tw2de_core_layout_others_mask)) & 7u;
+      const uint32_t moved = RexSetGuestThreadCoreLayout(0, others, six ? 5 : 2);
       if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("[renut] tw2de_renut_core_layout: the thread that calls Swap on core 0 (the module's main thread: {}), "
                 "the other guest threads on the cores of mask {:X} ({} threads set)",
-                RexGuestLayoutCallerIsMain() ? "yes" : "no", REXCVAR_GET(tw2de_core_layout_others_mask) & 7, moved);
+                RexGuestLayoutCallerIsMain() ? "yes" : "no", others, moved);
     }
 #endif
   }

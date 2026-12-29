@@ -4,7 +4,15 @@
 
 #include "profiler/profiler.h"
 
-REXCVAR_DEFINE_INT32(tw2de_background_compile_core, 2, "Game",
+// Switch 2 gives the title six cores (tw2de_six_core): the render thread and the compile threads get one each.
+#if defined(__SWITCH2__)
+#define TW2DE_RING_CORE 3
+#define TW2DE_COMPILE_CORE 4
+#else
+#define TW2DE_RING_CORE 1
+#define TW2DE_COMPILE_CORE 2
+#endif
+REXCVAR_DEFINE_INT32(tw2de_background_compile_core, TW2DE_COMPILE_CORE, "Game",
                      "Switch: the core the background pipeline/shader compile threads run on")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(tw2de_gpu_blend_skip, true, "Game",
@@ -48,7 +56,7 @@ REXCVAR_DEFINE_BOOL(masseffect_native_set4_differences, true, "MASSEFFECT", "NVK
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(tw2de_prewarm_threads, 1, "Game", "Threads that prewarm the pipeline list")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(tw2de_ring_core, 1, "Game", "Switch: the core the render thread is pinned to (-1 = none)")
+REXCVAR_DEFINE_INT32(tw2de_ring_core, TW2DE_RING_CORE, "Game", "Switch: the core the render thread is pinned to (-1 = none)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(masseffect_native_nvk_measure, 64, "MASSEFFECT", "NVK measuring by parts, 1 in N calls")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);

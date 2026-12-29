@@ -98,6 +98,7 @@ REXCVAR_DECLARE(int32_t, tw2de_render_height);         // cpu/tw2de_render_resol
 REXCVAR_DECLARE(int32_t, tw2de_drs);                    // render/dynamic_resolution.cpp (2026-11-07)
 REXCVAR_DECLARE(int32_t, tw2de_drs_min);                // render/dynamic_resolution.cpp (2026-11-08)
 REXCVAR_DECLARE(bool, input_xbox_layout);  // sdk/src/input/switch/switch_input_driver.cpp (2026-12-19)
+REXCVAR_DECLARE(bool, tw2de_handheld_1080p_present);  // sdk/src/ui/window_switch.cpp
 
 REXCVAR_DEFINE_BOOL(tw2de_fps_overlay, true, "Game/Diagnostics",
                     "Show the FPS counter and frame-time graph on Switch 2");
@@ -113,6 +114,13 @@ namespace renut::nxs {
 
 namespace {
 
+// The default row of kResolutions: 1920x1080 on Switch 2, whose own screen has that size, else the game's own.
+#if defined(__SWITCH2__)
+constexpr int kDefaultResolution = 4;
+#else
+constexpr int kDefaultResolution = 1;
+#endif
+
 // tw2de (2026-11-07): the graphics settings of one console mode (the Handheld and Docked settings pages).
 struct Profile {
   int interval = 2;   // 1-4
@@ -120,7 +128,7 @@ struct Profile {
   // +24/+28 1280 x 720, where FF XIII's had 1024 x 576).
   // kResolutions. TW2 (2026-11-14): 0 = 1024x576, 1 = 1280x672 (the game's own, the default), 2 = 1280x720,
   // 3 = 1600x900, 4 = 1920x1080 (kResOwn ...).
-  int resolution = 1;
+  int resolution = kDefaultResolution;
   // tw2de (2026-11-07): dynamic resolution (tw2de_drs): 0 off, else its lowest height in percent of the
   // Resolution's (tw2de_drs_min; kDynresChoices). 2026-11-08: the player picks the lowest. 2026-11-09: off by
   // default (the defaults are the game's own: FF XIII-2's 1280x720 scene, MSAA 2x, Lanczos, no dynamic resolution).
@@ -1916,6 +1924,9 @@ bool ScreenWants1080p() {
     return false;
   if (mode == 2)
     return true;
+  if (REXCVAR_GET(tw2de_handheld_1080p_present) &&
+      appletGetOperationMode() != AppletOperationMode_Console)
+    return true;
   static bool asked = false, last = false;
   static u64 asked_at = 0;
   const u64 now = armGetSystemTick();
@@ -1972,7 +1983,11 @@ void ScreenFramebuffer::Close() {
   }
   open = false;
   fb = Framebuffer{};
-  nwindowSetDimensions(nwindowGetDefault(), 1280, 720);  // as the window was made (display_sync.cpp)
+  // The size the next screen presents at.
+  if (ScreenWants1080p())
+    nwindowSetDimensions(nwindowGetDefault(), 1920, 1080);
+  else
+    nwindowSetDimensions(nwindowGetDefault(), 1280, 720);
 }
 
 // tw2de (2026-11-01): the Language row's choice for the console's own language, for a first start (no settings file):

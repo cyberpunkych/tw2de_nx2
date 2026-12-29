@@ -17899,14 +17899,19 @@ PresentImage FrontBufferImageLocked(u32 texture_va, i32 x1, i32 y1, i32 x2, i32 
   // scene's frame without its copy into the output's targets: menus) shows its drawn part.
   const float fill = texture->scale.drs ? DrsFillOfCode(texture->drs_code) : 1.0f;
   auto drawn = [&](u32 guest) {
+#if defined(__SWITCH__)
+    // The target's own image is shown: a 1920x1080 output draws it at 1.5x, whatever its resolve's scale is.
+    if (shown_surface)
+      return std::max<uint32_t>(shown_surface->scale.Size(guest), 1u);
+#endif
     return std::max<uint32_t>(uint32_t(std::lround(double(texture->scale.Size(guest)) * double(fill))), 1u);
   };
   image.source_width = drawn(texture->width);
   image.source_height = drawn(texture->height);
 #if defined(__SWITCH__)
   if (shown_surface) {
-    image.source_width = shown_surface->width;
-    image.source_height = shown_surface->height;
+    image.source_width = drawn(shown_surface->width);
+    image.source_height = drawn(shown_surface->height);
   }
 #endif
   // tw2de: the scaler's source rect (Swap), when it is a part of the texture from its corner.

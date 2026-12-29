@@ -44,6 +44,10 @@ REXCVAR_DECLARE(bool, tw2de_fps_overlay);
 #endif
 #if defined(__SWITCH__)
 #include <rex/switch_boot_log.h>
+#include <switch.h>
+#endif
+#if defined(__SWITCH2__)
+#include <plume_vulkan.h>
 #endif
 
 // tw2de (2026-10-17, deko3d renderer tests): the captures copy the game's frame texture as it is (4-byte formats only,
@@ -604,8 +608,12 @@ bool DiagMovieRgbaImageLocked(VideoState &s, PresentImage &out) {
     return false;
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
   if (!g_diag_movie_rgba.texture || g_diag_movie_rgba.width != width || g_diag_movie_rgba.height != height) {
-    g_diag_movie_rgba.view.reset();
-    g_diag_movie_rgba.texture.reset();
+    // The GPU can still be reading the old texture, through its slot too, for the frame before this one.
+    Video::RetireLocked(std::move(g_diag_movie_rgba.view));
+    Video::RetireLocked(std::move(g_diag_movie_rgba.texture));
+    if (g_diag_movie_rgba.slot != kInvalidDescriptor)
+      Video::FreeTextureSlotLocked(g_diag_movie_rgba.slot);
+    g_diag_movie_rgba.slot = kInvalidDescriptor;
     g_diag_movie_rgba.texture = s.device->createTexture(plume::RenderTextureDesc::Texture2D(width, height, 1, kFormat));
     if (!g_diag_movie_rgba.texture)
       return false;
@@ -613,8 +621,7 @@ bool DiagMovieRgbaImageLocked(VideoState &s, PresentImage &out) {
     g_diag_movie_rgba.view = g_diag_movie_rgba.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
     if (!g_diag_movie_rgba.view)
       return false;
-    if (g_diag_movie_rgba.slot == kInvalidDescriptor)
-      g_diag_movie_rgba.slot = Video::AllocateTextureSlotLocked();
+    g_diag_movie_rgba.slot = Video::AllocateTextureSlotLocked();
     if (g_diag_movie_rgba.slot == kInvalidDescriptor)
       return false;
     Video::SetTextureSlotLocked(g_diag_movie_rgba.slot, g_diag_movie_rgba.texture.get(), g_diag_movie_rgba.view.get());
@@ -683,8 +690,12 @@ bool GameFrameSampleImageLocked(VideoState &s, const PresentImage &source, Prese
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
   if (!g_game_frame_sample.texture || g_game_frame_sample.width != source.width ||
       g_game_frame_sample.height != source.height) {
-    g_game_frame_sample.view.reset();
-    g_game_frame_sample.texture.reset();
+    // The GPU can still be reading the old texture, through its slot too, for the frame before this one.
+    Video::RetireLocked(std::move(g_game_frame_sample.view));
+    Video::RetireLocked(std::move(g_game_frame_sample.texture));
+    if (g_game_frame_sample.slot != kInvalidDescriptor)
+      Video::FreeTextureSlotLocked(g_game_frame_sample.slot);
+    g_game_frame_sample.slot = kInvalidDescriptor;
     g_game_frame_sample.texture =
         s.device->createTexture(plume::RenderTextureDesc::Texture2D(source.width, source.height, 1, kFormat));
     if (!g_game_frame_sample.texture)
@@ -694,8 +705,7 @@ bool GameFrameSampleImageLocked(VideoState &s, const PresentImage &source, Prese
         g_game_frame_sample.texture->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
     if (!g_game_frame_sample.view)
       return false;
-    if (g_game_frame_sample.slot == kInvalidDescriptor)
-      g_game_frame_sample.slot = Video::AllocateTextureSlotLocked();
+    g_game_frame_sample.slot = Video::AllocateTextureSlotLocked();
     if (g_game_frame_sample.slot == kInvalidDescriptor)
       return false;
     Video::SetTextureSlotLocked(g_game_frame_sample.slot, g_game_frame_sample.texture.get(),
@@ -714,8 +724,18 @@ bool GameFrameSampleImageLocked(VideoState &s, const PresentImage &source, Prese
   cmd->barriers(plume::RenderBarrierStage::COPY,
                 plume::RenderTextureBarrier(g_game_frame_sample.texture.get(), plume::RenderTextureLayout::COPY_DEST));
   g_game_frame_sample.layout = plume::RenderTextureLayout::COPY_DEST;
+  // Without a box the whole source is copied, whatever the destination's size.
+  uint32_t copy_width = g_game_frame_sample.width, copy_height = g_game_frame_sample.height;
+#if defined(__SWITCH2__)
+  if (IsVulkan()) {
+    const auto &desc = static_cast<const plume::VulkanTexture *>(source.texture)->desc;
+    copy_width = std::min(copy_width, uint32_t(desc.width));
+    copy_height = std::min(copy_height, uint32_t(desc.height));
+  }
+#endif
+  const plume::RenderBox copy_box(0, 0, int32_t(copy_width), int32_t(copy_height));
   cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(g_game_frame_sample.texture.get(), 0, 0),
-                         plume::RenderTextureCopyLocation::Subresource(source.texture, 0, 0), 0, 0, 0, nullptr);
+                         plume::RenderTextureCopyLocation::Subresource(source.texture, 0, 0), 0, 0, 0, &copy_box);
   // Leave the source in the layout the next bind expects to transition from.
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(source.texture, source_before == plume::RenderTextureLayout::UNKNOWN
@@ -1255,6 +1275,20 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
     if (Output1080p() != applied_1080p) {
       applied_1080p = Output1080p();
       plume::Deko3DSetSwapChainSize(s.swap_chain.get(), applied_1080p ? 1920 : 1280, applied_1080p ? 1080 : 720);
+      s.resize_requested.store(true, std::memory_order_release);
+    }
+  }
+#endif
+#if defined(__SWITCH2__)
+  // Vulkan's swap chain takes the NWindow's size unless SetSwitchSwapChainSize says otherwise: both have to change.
+  if (IsVulkan()) {
+    static bool applied_1080p = false;
+    if (Output1080p() != applied_1080p) {
+      applied_1080p = Output1080p();
+      const uint32_t w = applied_1080p ? 1920 : 1280, h = applied_1080p ? 1080 : 720;
+      if (NWindow *win = nwindowGetDefault())
+        nwindowSetDimensions(win, w, h);
+      plume::SetSwitchSwapChainSize(w, h);
       s.resize_requested.store(true, std::memory_order_release);
     }
   }

@@ -105,6 +105,19 @@ REXCVAR_DEFINE_INT32(switch_audio_thread_cores, 2, "Kernel",
     .range(0, 7)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Off: the guest threads stay within cores 0-2, the three a Switch title has.
+#if defined(__SWITCH2__)
+#define TW2DE_SIX_CORE true
+#else
+#define TW2DE_SIX_CORE false
+#endif
+REXCVAR_DEFINE_BOOL(tw2de_six_core, TW2DE_SIX_CORE, "Game/Enhancements",
+                    "Switch 2: at the first Swap, keep the thread that calls Swap on core 0 and put the other "
+                    "guest threads on cores 2-5. Off keeps the guest threads on cores 0-2")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+extern "C" bool RexTw2deSixCore() { return REXCVAR_GET(tw2de_six_core); }
+
 #if REX_PLATFORM_SWITCH
 namespace {
 // tw2de (2026-10-20, from sa2-nx, RexSetGuestThreadCoreLayout): the guest threads' cores besides the main thread's (0: the
@@ -432,7 +445,7 @@ const std::vector<GuestThreadPlacement>& GuestThreadPlacements() {
                                                                                      : colon2 - colon - 1)
                                       .c_str(),
                                   nullptr, 16)) &
-            0x7;
+            (REXCVAR_GET(tw2de_six_core) ? 0x3Fu : 0x7u);
         uint32_t p = colon2 == std::string::npos ? 0 : uint32_t(std::strtoul(item.substr(colon2 + 1).c_str(), nullptr, 16));
         if (p) {
           static const uint64_t allowed = [] {

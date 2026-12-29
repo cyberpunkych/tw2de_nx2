@@ -621,6 +621,8 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
     // Stash pointer in struct.
     // FIXME: This assumes the object contains a dispatch header (some don't!)
     StashHandle(header, object->handle());
+    // Without it guest_object() is 0 for an object the guest made itself.
+    object->SetNativePointer(kernel_state->memory()->HostToGuestVirtual(native_ptr), true);
 
     return object_ref<XObject>(object);
   }

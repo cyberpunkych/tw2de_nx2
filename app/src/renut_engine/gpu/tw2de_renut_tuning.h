@@ -113,8 +113,8 @@ void OnPrebuildWorkerStart();
 // background core and priority, as the prebuild workers.
 void OnBackgroundThreadStart(const char *what);
 // tw2de (2026-10-27): on a helper of the memexport results' copy to guest memory (render/draw.cpp, CopyHelpers),
-// as it starts: the render thread's priority, on core 0 (index 0, the record worker's) or 2 (index 1, the compile
-// threads'); the render thread waits for them, so nothing else of the renderer runs meanwhile.
+// as it starts: the render thread's priority, on core 0 (index 0) or 2 (index 1). With tw2de_six_core, helper 0
+// is pinned to core 1 so core 0 can stay with the thread that calls Swap.
 void OnCopyHelperStart(uint32_t index);
 // How many prebuild workers to start; Renut's own count off the Switch.
 uint32_t PrebuildWorkers(uint32_t renut_count);

@@ -1625,6 +1625,8 @@ void OnBackgroundThreadStart(const char *what) {
 #endif
 }
 
+extern "C" bool RexTw2deSixCore();
+
 void OnCopyHelperStart(uint32_t index) {
 #if REX_PLATFORM_SWITCH
   // tw2de (2026-11-05, seen17): both at the render thread's priority again. seen16 put the core 0 helper at 0x3B (the
@@ -1632,7 +1634,8 @@ void OnCopyHelperStart(uint32_t index) {
   // 65.7/85.1/68.2 in seen15) and the render thread waiting for it: a helper that joined a run and then lost core 0 to
   // main (equal priority: Horizon's 10 ms turn) held the run's end; the copy kernel's frame 51.5 ms busy, 32.4 ms of
   // it running (seen15: 27 ms busy). The join-on-demand runs stay (UntileHelpers::Run, CopyHelpers::RunAll).
-  const int core = index == 0 ? 0 : 2;
+  // tw2de_six_core: helper 0 on core 1, so the thread that calls Swap has core 0 to itself.
+  const int core = index == 0 ? (RexTw2deSixCore() ? 1 : 0) : 2;
   const int priority = int(kRenderThreadPriority);
   const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(priority);
   const bool core_ok = RexSwitchPinCurrentThreadToCore(core);

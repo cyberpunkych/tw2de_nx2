@@ -44,6 +44,8 @@ REXCVAR_DEFINE_STRING(renut_post_process_precision, "High", "Nuts&Bolts/Graphics
                       "uses 16 bits.")
     .allowed({"Game", "High"});
 
+REXCVAR_DECLARE(bool, tw2de_handheld_1080p_present);
+
 REXCVAR_DEFINE_INT32(tw2de_diag_output, 0, "Game/Diagnostics",
                      "The output's size (2026-11-07): 0 automatic (docked: the console's display resolution, 1920x1080 "
                      "on a 1080p TV, the 1280x720 targets then drawn at 1.5x; in hand 1280x720), 1 always 1280x720, "
@@ -197,8 +199,7 @@ static bool DisplayIs1080p(bool docked) {
 // resolution), read at each frame's latch.
 static bool Output1080pNow() {
   static const int32_t mode = REXCVAR_GET(tw2de_diag_output);
-  static const bool able = mode != 1 && IsDeko3D();
-  if (!able)
+  if (mode == 1)
     return false;
   if (mode == 2)
     return true;
@@ -206,6 +207,12 @@ static bool Output1080pNow() {
   // Reverse-NX's mode when its overlay rules ("Controlled by system" No), else the console's: "docked" in hand gives
   // 1080p (the panel shows it scaled down), "handheld" in the dock 720p (the TV scales it up).
   const bool docked = rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console);
+  // The Switch 2's own screen is 1920x1080 (sdk/src/ui/window_switch.cpp).
+  if (!docked && REXCVAR_GET(tw2de_handheld_1080p_present))
+    return true;
+  static const bool able = IsDeko3D();
+  if (!able)
+    return false;
   const bool display_1080p = DisplayIs1080p(docked);  // the console's display resolution
   return docked && display_1080p;
 #else

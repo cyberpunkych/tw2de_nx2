@@ -17,6 +17,15 @@
 
 #include "rex/ui/switch_saltynx.h"
 
+// The Switch 2's own screen is 1920x1080, the Switch's 1280x720. At file scope: the renderer declares the same name.
+#if defined(__SWITCH2__)
+#define TW2DE_HANDHELD_1080P true
+#else
+#define TW2DE_HANDHELD_1080P false
+#endif
+REXCVAR_DEFINE_BOOL(tw2de_handheld_1080p_present, TW2DE_HANDHELD_1080P, "Game/Enhancements",
+                    "Switch 2 handheld: present at 1920x1080 instead of 1280x720")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::ui {
 
@@ -63,6 +72,11 @@ SwitchWindowedAppContext& WindowSwitch::switch_app_context() const {
 void WindowSwitch::QueryDisplayResolution(uint32_t& width_out, uint32_t& height_out) {
   const bool docked =
       rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console);
+  if (!docked && REXCVAR_GET(tw2de_handheld_1080p_present)) {
+    width_out = 1920;
+    height_out = 1080;
+    return;
+  }
   s32 width = 0;
   s32 height = 0;
   if (R_SUCCEEDED(appletGetDefaultDisplayResolution(&width, &height)) && width > 0 && height > 0 &&
@@ -88,6 +102,8 @@ bool WindowSwitch::OpenImpl() {
 
   uint32_t width, height;
   QueryDisplayResolution(width, height);
+  if (nwindow_ && REXCVAR_GET(tw2de_handheld_1080p_present))
+    nwindowSetDimensions(nwindow_, width, height);
   REXLOG_INFO("WindowSwitch: {} mode, display resolution {}x{}",
               rex::ui::switch_saltynx::BaseMode(appletGetOperationMode() == AppletOperationMode_Console) ? "docked" : "handheld",
               width, height);

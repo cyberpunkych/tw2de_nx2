@@ -20,7 +20,7 @@ The original Switch version was confirmed fully playable: https://github.com/rec
 A settings menu at the first start (smash A button after launching homebrew to show it again), with separate graphics settings for handheld and docked:
 
 - Frame interval: 1 to 4 display refreshes a frame (2, the default, is 30 FPS; 1 is 60 FPS at 60 Hz)
-- Resolution of the 3D scene: 1024x576, 1280x672 (the game's own, the default), 1280x720, 1600x900, 1920x1080
+- Resolution of the 3D scene: 1024x576, 1280x672 (the game's own, the default on the original Switch), 1280x720, 1600x900, 1920x1080 (the default on Switch 2)
 - Anti-aliasing: off, FXAA (the game's own, the default) or FSR 3.1
 - Upscaler: bilinear (the default), Lanczos or FSR 1
 - Dynamic resolution
@@ -30,7 +30,7 @@ A settings menu at the first start (smash A button after launching homebrew to s
 Additional improvements:
 - A popup when an achievement is unlocked
 - Camera speed in game settings: 1% to 100%
-- 1920x1080 output when docked on a 1080p TV
+- 1920x1080 output: docked on a 1080p TV on the original Switch, on the console's own screen on Switch 2
 - The Switch's buttons in the game's interface (the button pictures and the controller picture)
 - Removed any notification about installing on drive and removed option for choosing mass storage from game settings.
 
@@ -84,9 +84,19 @@ Game files are not included in the repository or in releases. The NRO needs the 
 
 Settings are saved in `/switch/tw2de_settings.ini`, next to the NRO. Saves and achievements are stored in `/switch/tw2de_nx/User/`. Keep that folder when updating the NRO.
 
-On Switch 2, 1280x720 with FXAA was tested in handheld mode. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
+On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). They were tested in handheld mode only; docked mode has not been tested. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
 
-Known Switch 2 issue: some textures, including hair, a tent wall, and clothing, show duplicate images. These duplicates are present in the game's source textures.
+An existing `tw2de_settings.ini` keeps its own values after an update. To get the new defaults, choose **Reset settings** in the startup menu.
+
+The Switch 2 build uses six CPU cores by default. To go back to three, put these lines in `/switch/tw2de.toml`:
+
+```toml
+tw2de_six_core = false
+tw2de_ring_core = 1
+tw2de_background_compile_core = 2
+```
+
+Known Switch 2 issues: occasional long frames of about 0.1 s remain. Some textures, including hair, a tent wall, and clothing, show duplicate images. These duplicates are present in the game's source textures.
 
 ### Building for Switch 2
 
