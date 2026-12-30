@@ -28,7 +28,7 @@ Evidence labels used in this file:
 | Defaults | Handheld, 1920x1080 scene and output, FXAA, bilinear, 30 FPS cap, dynamic resolution off |
 | Measured speed | 29.82-30.00 FPS on 16 camp walks in a 20-minute run, P99 about 36 ms, 17 walk frames over 50 ms, longest 229.90 ms. Build `0540d182`, before the crash fix. |
 | Tested content | Tutorial, prologue, beginning of act one (README) |
-| Not tested | Docked mode, the rest of the game, FSR 1 against bilinear. |
+| Not tested | The rest of the game, FSR 1 against bilinear. Docked play was confirmed by the owner on the build released as `switch2-v0.1.4`. |
 
 ## 2. The process in order
 
@@ -408,7 +408,7 @@ Optional capture tool: [NX2 Capture](https://github.com/cyberpunkych/NX2Capture)
 - The fixes of `switch2-v0.1.2` were tested on build `ce716196`, which has the same code except for a build guard for the original Switch and the level of two log lines. The release notes say whether the released file itself was run.
 - The 40 FPS mode of `switch2-v0.1.3` was not fully tested. The same pacing was measured in another port. The release notes say what was run.
 - The cause of the device loss is likely, not proven. See section 8.
-- Docked mode was not tested. In the source, docked output on Switch 2 is 1280x720.
+- Docked play was confirmed by the owner on the build released as `switch2-v0.1.4`. In the source, docked Switch 2 output follows the TV: 1920x1080 when the display is 1080p, otherwise 1280x720. Earlier Switch 2 builds sent 1280x720 to the TV.
 - Motion shimmer and FSR 1 against bilinear were not tested.
 - Content beyond the start of act one was not tested on Switch 2.
 - The cause of the remaining long frames is unknown, and no further work on them is planned.

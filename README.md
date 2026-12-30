@@ -30,7 +30,7 @@ A settings menu at the first start (smash A button after launching homebrew to s
 Additional improvements:
 - A popup when an achievement is unlocked
 - Camera speed in game settings: 1% to 100%
-- 1920x1080 output: docked on a 1080p TV on the original Switch, on the console's own screen on Switch 2
+- 1920x1080 output: docked on a 1080p TV, and on the Switch 2's own screen
 - The Switch's buttons in the game's interface (the button pictures and the controller picture)
 - Removed any notification about installing on drive and removed option for choosing mass storage from game settings.
 
@@ -84,7 +84,7 @@ Game files are not included in the repository or in releases. The NRO needs the 
 
 Settings are saved in `/switch/tw2de_settings.ini`, next to the NRO. Saves and achievements are stored in `/switch/tw2de_nx/User/`. Keep that folder when updating the NRO.
 
-On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). They were tested in handheld mode only; docked mode has not been tested. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
+On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode and when docked to a 1080p TV, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). Docked play on this build was confirmed on a console. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
 
 On Switch 2, the **40 fps (120 Hz)** choice in the same row holds the game to 40 FPS on a 120 Hz display, showing each frame for three refreshes. On a 60 Hz display this choice runs at 30 FPS. At 1920x1080 the game may not hold 40 FPS in every scene, so a lower resolution may be needed. This mode has not been fully tested. If it causes trouble, go back to frame interval 2 (30 FPS).
 

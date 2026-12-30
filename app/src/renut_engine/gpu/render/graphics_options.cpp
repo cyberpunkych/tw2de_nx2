@@ -210,6 +210,14 @@ static bool Output1080pNow() {
   // The Switch 2's own screen is 1920x1080 (sdk/src/ui/window_switch.cpp).
   if (!docked && REXCVAR_GET(tw2de_handheld_1080p_present))
     return true;
+#if defined(__SWITCH2__)
+  // Vulkan on Switch 2. Docked, the output is the TV's resolution: 1920x1080
+  // when the display is 1080p, otherwise 1280x720. The deko3d gate below used
+  // to force Vulkan docked output to 1280x720 even when the scene was 1920x1080.
+  if (docked)
+    return DisplayIs1080p(true);
+  return false;
+#endif
   static const bool able = IsDeko3D();
   if (!able)
     return false;
