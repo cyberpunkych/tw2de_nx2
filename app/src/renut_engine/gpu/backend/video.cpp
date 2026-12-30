@@ -47,6 +47,7 @@
 #include "renut_engine/frame_timing.h"  // tw2de (2026-11-05): the frame's pieces (tw2de_diag_vsync_timing)
 
 namespace renut::gpu {
+void OcclusionQueriesResumeLocked();  // d3d/hooks/query.cpp
 void NoteGpuWaitMsLocked(double ms);  // tw2de (2026-10-27): render/draw.cpp, the [burst] line
 }
 #if defined(PLUME_DEKO3D)
@@ -877,6 +878,7 @@ void SubmitAndWaitLocked(VideoState &s) {
   s.slot_list[cur] = nullptr;
   s.command_list = tw2de::renut_gpu::record::Wrap(s.command_lists[cur].get());
   s.command_list->begin();
+  renut::gpu::OcclusionQueriesResumeLocked();
   s.list_draws = 0;
   ++s.list_generation;
   BeginListTiming(s);
@@ -1105,6 +1107,7 @@ bool Video::EnsureCommandListLocked() {
   // tw2de (tw2de_renut_record_worker, package 28b): the proxy over the slot's list, played by the worker.
   s.command_list = tw2de::renut_gpu::record::Wrap(detail::SlotList(s, s.frame));
   s.command_list->begin();
+  renut::gpu::OcclusionQueriesResumeLocked();
   s.list_open = true;
   s.list_draws = 0;  // tw2de (2026-10-19, tw2de_deko3d_kick_submit)
   ++s.list_generation;
@@ -1213,6 +1216,7 @@ void Video::KickLocked() {
   s.slot_list[cur] = next.get();
   s.command_list = tw2de::renut_gpu::record::Wrap(next.get());
   s.command_list->begin();
+  renut::gpu::OcclusionQueriesResumeLocked();
   s.list_draws = 0;
   ++s.list_generation;
   detail::BeginListTiming(s);

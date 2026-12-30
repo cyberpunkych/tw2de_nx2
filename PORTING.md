@@ -2,7 +2,7 @@
 
 Русская версия: [PORTING.ru.md](PORTING.ru.md)
 
-Standalone note for the repository `cyberpunkych/tw2de_nx2`. It repeats the shared process, so you need no other file. Written on 2026-12-30 from the project notes, then checked against the source at `e98bab1f` and the console logs.
+Standalone note for the repository `cyberpunkych/tw2de_nx2`. It repeats the shared process, so you need no other file. Written on 2026-12-30 from the project notes, then checked against the source at `e98bab1f` and the console logs. The occlusion and scene resolution fixes of `switch2-v0.1.2` were added later the same day.
 
 This is a handoff for an agent that will port a similar game: a static recompilation of an Xbox 360 title, or another large engine with a guest address space and translated shaders. It records what was done, what broke and why, and what is still unknown.
 
@@ -20,13 +20,14 @@ Evidence labels used in this file:
 | --- | --- |
 | Repository | [cyberpunkych/tw2de_nx2](https://github.com/cyberpunkych/tw2de_nx2) |
 | Upstream | [recomp-nx/tw2de_nx](https://github.com/recomp-nx/tw2de_nx), original Switch, deko3d, GPL-3.0 |
-| Latest release checked (2026-12-30, 02:30 Moscow time) | `switch2-v0.1.1`, commit `e98bab1fb2e12429d4db25b02b63734393955246` |
-| NRO | `tw2de-switch2.nro`, 134086773 bytes, SHA-256 `27d325ac4e1c9b7018aeb95879874addc03273f1125f12e4b103417bba30c9ec` |
+| Release this note was first written for (2026-12-30, 02:30 Moscow time) | `switch2-v0.1.1`, commit `e98bab1fb2e12429d4db25b02b63734393955246` |
+| Its NRO | `tw2de-switch2.nro`, 134086773 bytes, SHA-256 `27d325ac4e1c9b7018aeb95879874addc03273f1125f12e4b103417bba30c9ec` |
+| Later release | `switch2-v0.1.2`: occlusion queries counted on Vulkan and the scene resolution of the current mode (section 8). Tested on build `ce716196`. The size and SHA-256 of the released NRO are in its release notes. |
 | Game version | Xbox 360, Title ID `4E4D0855`, Media ID `6FEB834A`, title update 1. PC files do not work: the byte order differs. |
 | Defaults | Handheld, 1920x1080 scene and output, FXAA, bilinear, 30 FPS cap, dynamic resolution off |
 | Measured speed | 29.82-30.00 FPS on 16 camp walks in a 20-minute run, P99 about 36 ms, 17 walk frames over 50 ms, longest 229.90 ms. Build `0540d182`, before the crash fix. |
 | Tested content | Tutorial, prologue, beginning of act one (README) |
-| Not tested | The release file itself: it was copied to the card and its hash read back, but we never launched it. Docked mode, the rest of the game, FSR 1 against bilinear. |
+| Not tested | Docked mode, the rest of the game, FSR 1 against bilinear. |
 
 ## 2. The process in order
 
@@ -211,7 +212,7 @@ Follow this list top to bottom on a similar port.
 | New game: the save folder cannot be created | Session log: `0xc0000022`, then `0xc0000035` | `gamesaves` is inside the read-only game folder. After the redirect, the folder already existed and the game insisted on creating it. | Redirect to `/switch/tw2de_nx/User/gamesaves` and open the folder if it exists. This did not cure the crash in the next row. |
 | New game: crash at guest address 0 | Logged the return address of the null call | A physics worker ran before the constructor had stored its owner | `sub_825CA858` waits until the owner and its method table are filled in (`tw2de_physics_start.cpp`) |
 | Upside-down picture, torn 3D | Compared the deko3d and Vulkan viewport rules | Viewport Y direction | Negative-height viewport for game draws only. Present and the copies that use `gl_FragCoord` keep a positive one. |
-| Wait on an occlusion query never ends | Log | Queries are not counted on the Vulkan path | Return "visible". Hidden objects may still be drawn. |
+| Wait on an occlusion query never ends | Log | Queries were not counted on the Vulkan path | Up to `switch2-v0.1.1`: return "visible". That left light halos visible through floors (section 8). Since `switch2-v0.1.2` the GPU counts them, and a query with no result after 200 ms is answered "visible". |
 | Crash on load: `Invalid argument` when locking a mutex | Crash stack, then the memory layout of the binary | Likely an out-of-range chunk index in the device-state deltas, which would overwrite that mutex. The code fault is real; the log did not show that it happened. | Bounds checks; drop bad headers |
 
 One of these steps was wasted on the wrong logs: they came from an older NRO. Check the build before you read a log.
@@ -247,10 +248,22 @@ The menu geometry was accepted, positions were right, and the target stayed blac
 | Ghost images in hair, cloth, a tent wall | The extracted textures are byte-identical to `texture.cache` | None. It is in the game's own data. |
 | Device loss (`Vulkan device lost`), three times on 29 December | **Likely:** when the shown frame changed size, the code freed its texture and view at once and reused the descriptor slot while the GPU could still read them. Movie frames had the same fault. | Retire the old texture, view and slot until the GPU is done (`present.cpp`). Fixed in `switch2-v0.1.1`. |
 | Picture cropped to the top left with 1920x1080 output | `FrontBufferImageLocked` scaled the size of the shown surface but not its source rectangle | Scale both. Fixed in `switch2-v0.1.1`. |
+| Light halos drawn through the floor, for example from windows one floor below in the Flotsam tavern | The game draws halos without a depth test and hides them only by occlusion queries. Every query was answered "visible". | Count samples with Vulkan occlusion queries (`query.cpp`, `plume_vulkan.cpp`). Fixed in `switch2-v0.1.2`. |
+| A lower handheld resolution did not change the scene | The scene was made at the larger of the handheld and docked resolutions. Only deko3d then draws the smaller one inside it. | On Vulkan, use the resolution of the mode the game starts in (`boot_menu_switch.cpp`). Docking during play keeps that size until the next start. Fixed in `switch2-v0.1.2`. |
 
 The alias-window pattern was found by sorting bad and good resources by guest address. Do this early when only some assets are broken.
 
-**How sure is the device-loss cause?** One of the three crash logs has the driver's code: channel error `0x1f`, a GPU access to an unmapped address. The driver gives no address, so nothing ties it to that texture directly. The evidence is the fault in the code and one clean session after the fix: session 147, build `93a2c18c`, about 21 minutes, 16 changes of frame size, no GPU fault, normal exit. The owner says it included the story scene where the crashes happened; the log does not name scenes. That session ran handheld with a 1280x672 scene, 1920x1080 output, FXAA and frame interval 1. It mostly held 30-50 FPS outside menus and movies.
+**How sure is the device-loss cause?** One of the three crash logs has the driver's code: channel error `0x1f`, a GPU access to an unmapped address. The driver gives no address, so nothing ties it to that texture directly. The evidence is the fault in the code and one clean session after the fix: session 147, build `93a2c18c`, about 21 minutes, 16 changes of frame size, no GPU fault, normal exit. The owner says it included the story scene where the crashes happened; the log does not name scenes. That session ran handheld with a 1920x1080 scene, 1920x1080 output, FXAA and frame interval 1. The handheld setting was 1280x672, but the scene took the docked setting's 1920x1080 because of the resolution fault in the table above. It mostly held 30-50 FPS outside menus and movies.
+
+### Occlusion queries and light halos
+
+For each halo the game draws an invisible box twice: once without a depth test and once with it. The ratio of the two sample counts sets the halo's brightness. The deko3d path reads a running samples-passed counter before and after the box. A Vulkan occlusion query lives only inside one render pass, so each stretch of draws in a pass is its own query, and the results are added up into the same running counter.
+
+Measured on build `ce716196` in the tavern at 1280x672: the halos from the floor below were gone, and the GPU time stayed at about 15 ms. A new game loaded, and about 14 minutes of walking in the tavern ran at 59-60 FPS without a crash. `tw2de_vk_occlusion = 0` in `/switch/tw2de.toml` brings back the old "visible" answer.
+
+Halos of visible windows are dimmer than before, because the game now sets their brightness from the share of the box that is visible. Two windows measured 36% and 41%. Before, every halo was at full brightness.
+
+With the resolution fix, the same spot in the tavern took 15.1 ms of GPU time (60 FPS) at 1280x672 and 25.2 ms (39.6 FPS) at 1920x1080.
 
 ## 9. Performance: what helped and what did not
 
@@ -388,7 +401,8 @@ Optional capture tool: [NX2 Capture](https://github.com/cyberpunkych/NX2Capture)
 
 ## 15. Open questions and thin evidence
 
-- We never launched the released `switch2-v0.1.1` file (`27d325ac`). Two earlier builds ran on the console: `0540d182` for 20 minutes without the crash fix, and `93a2c18c` for about 21 minutes with it.
+- The long runs before `switch2-v0.1.1` used two earlier builds: `0540d182` for 20 minutes without the crash fix, and `93a2c18c` for about 21 minutes with it. The released file (`27d325ac`) was played later.
+- The fixes of `switch2-v0.1.2` were tested on build `ce716196`, which has the same code except for a build guard for the original Switch and the level of two log lines. The release notes say whether the released file itself was run.
 - The cause of the device loss is likely, not proven. See section 8.
 - Docked mode was not tested. In the source, docked output on Switch 2 is 1280x720.
 - Motion shimmer and FSR 1 against bilinear were not tested.
@@ -399,4 +413,4 @@ Optional capture tool: [NX2 Capture](https://github.com/cyberpunkych/NX2Capture)
 
 ## 16. Where the evidence came from
 
-The measurements and the order of events come from the project's own notes and console logs, which are not public. Code statements were checked against this repository at `e98bab1f` on 2026-12-30. Test coverage and defaults also appear in the README. No new console run was made for this file.
+The measurements and the order of events come from the project's own notes and console logs, which are not public. Code statements were checked against this repository at `e98bab1f` on 2026-12-30. Test coverage and defaults also appear in the README. No new console run was made for the first version of this file. The `switch2-v0.1.2` results come from console runs made for those fixes.

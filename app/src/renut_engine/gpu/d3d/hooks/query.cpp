@@ -56,6 +56,28 @@ int g_tw2_open_queries = 0;
 
 using namespace renut::gpu;
 
+// Switch 2: plume's Vulkan back end (plume_vulkan.cpp) keeps the same running count from occlusion queries.
+namespace plume {
+#if TW2DE_SWITCH_NO_VULKAN  // a deko3d-only Switch build has no Vulkan back end
+inline std::unique_ptr<RenderQueryPool> CreateVulkanOcclusionPool(RenderDevice *, volatile uint64_t *) {
+  return nullptr;
+}
+inline void VulkanOcclusionPump(RenderQueryPool *) {}
+inline bool VulkanOcclusionPrecise() { return false; }
+#else
+std::unique_ptr<RenderQueryPool> CreateVulkanOcclusionPool(RenderDevice *device, volatile uint64_t *reports);
+void VulkanOcclusionPump(RenderQueryPool *pool);
+bool VulkanOcclusionPrecise();
+#endif
+}  // namespace plume
+
+REXCVAR_DEFINE_INT32(tw2de_vk_occlusion, 2, "Game/Enhancements",
+                     "TW2 on Vulkan: the answer to the game's occlusion queries (the flares' brightness). 0: always "
+                     "visible, as switch2-v0.1.1 (flares show through floors and walls); 1: always hidden (a test: every flare goes "
+                     "out); 2: counted by the GPU")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REX_EXTERN(__imp__sub_82D110B0);  // D3DQuery_Issue(query, flags)
 REX_EXTERN(__imp__sub_82D11360);  // D3DQuery_GetData(query, data, size, flags)
 
@@ -83,6 +105,11 @@ std::unique_ptr<plume::RenderQueryPool> g_pool;  // render thread (created there
 const volatile uint64_t *g_reports = nullptr;
 uint32_t g_next = 0;
 std::atomic<uint64_t> g_resolved{0};
+constexpr uint32_t kVkStop = 0x80000000u, kVkResume = 0x40000000u;  // plume_vulkan.h OcclusionStop, OcclusionResume
+constexpr uint32_t kVkSegments = 8192;
+volatile uint64_t g_vk_reports[kReports * 2] = {};
+std::atomic<plume::RenderQueryPool *> g_vk_pool{nullptr};
+std::chrono::steady_clock::time_point g_vk_ready;
 
 u32 Be32(u32 va) {
   const auto *p = GuestPtr<const be_u32>(va);
@@ -103,7 +130,7 @@ std::vector<u32> Blocks(u32 query) {
 }
 
 // Render thread, State().mutex held: a samples-passed report into the next slot of the ring.
-int32_t ReportLocked() {
+int32_t ReportLocked(bool last = false) {
   plume::RenderCommandList *cmd = Video::CommandListLocked();
   if (!cmd && Video::EnsureCommandListLocked())
     cmd = Video::CommandListLocked();
@@ -111,14 +138,28 @@ int32_t ReportLocked() {
     return -1;
   if (!g_pool) {
     // Switch 2 draws with Vulkan. createQueryPool there is a timestamp pool, and
-    // Deko3DQueryReports reads a deko3d pool. Session 036 logged "no query pool"
+    // Deko3DQueryReports reads a deko3d pool, so Vulkan has an occlusion pool of its own.
+    // Without one every query is answered "visible": Session 036 logged "no query pool"
     // and the new-game load then waited on the occlusion sentinel.
     if (!IsDeko3D()) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        RGPU_ERROR("[queries] occlusion samples are not counted on this backend");
+      static bool tried = false;
+      if (tried)
+        return -1;
+      tried = true;
+      const int mode = REXCVAR_GET(tw2de_vk_occlusion);
+      if (mode == 2 && Video::Device())
+        g_pool = plume::CreateVulkanOcclusionPool(Video::Device(), g_vk_reports);
+      if (g_pool) {
+        RGPU_INFO("[queries] vulkan occlusion: mode {}, pool 1, precise {}", mode,
+                  plume::VulkanOcclusionPrecise() ? 1 : 0);
+      } else {
+        RGPU_WARN("[queries] vulkan occlusion: mode {}, pool 0, samples are not counted", mode);
+        return -1;
       }
+      g_reports = g_vk_reports;
+      cmd->resetQueryPool(g_pool.get(), 0, kVkSegments);
+      // Until the GPU has run that reset, a query's availability is undefined: the first ones read as visible.
+      g_vk_ready = std::chrono::steady_clock::now() + std::chrono::seconds(1);
       return -1;
     }
     if (plume::RenderDevice *device = Video::Device())
@@ -130,19 +171,52 @@ int32_t ReportLocked() {
       return -1;
     }
   }
+  if (!IsDeko3D() && !g_vk_pool.load(std::memory_order_relaxed)) {
+    if (std::chrono::steady_clock::now() < g_vk_ready)
+      return -1;
+    g_vk_pool.store(g_pool.get(), std::memory_order_release);
+  }
   const uint32_t index = g_next;
   g_next = (g_next + 1) % kReports;
   const_cast<volatile uint64_t *>(g_reports)[index * 2] = 0;
   const_cast<volatile uint64_t *>(g_reports)[index * 2 + 1] = 0;  // the timestamp: 0 until the GPU writes it
-  cmd->writeSamplesPassed(g_pool.get(), index);
+  cmd->writeSamplesPassed(g_pool.get(), index | (last && !IsDeko3D() ? kVkStop : 0u));
   return int32_t(index);
 }
 
 bool Written(int32_t index) { return index >= 0 && g_reports && g_reports[uint32_t(index) * 2 + 1] != 0; }
 
+void WriteBlocks(const std::vector<u32> &blocks, uint32_t samples) {
+  for (size_t b = 0; b < blocks.size(); b++)
+    if (u8 *block = GuestPtr<u8>(blocks[b])) {
+      std::memset(block, 0, 0x40);
+      if (b == 0)
+        std::memcpy(block + 0x10, &samples, 4);  // little-endian, as GetData reads it
+    }
+}
+
+constexpr uint32_t kVisible = 0x00FFFFFFu;
+
+// The game waits for this query for too long (its report's list was never submitted): visible, so the wait ends.
+void ResolveVisible(u32 query) {
+  std::lock_guard lock(g_mutex);
+  for (size_t i = 0; i < g_pending.size(); ++i)
+    if (g_pending[i].query == query) {
+      WriteBlocks(g_pending[i].blocks, kVisible);
+      g_pending[i] = std::move(g_pending.back());
+      g_pending.pop_back();
+      static std::atomic<uint32_t> lines{0};
+      if (lines.fetch_add(1) < 20)
+        RGPU_WARN("[queries] {:08X}: no result in 200 ms, taken as visible", query);
+      return;
+    }
+}
+
 // The finished queries' results into their blocks (any thread).
 void Resolve() {
   std::lock_guard lock(g_mutex);
+  if (plume::RenderQueryPool *pool = g_vk_pool.load(std::memory_order_acquire))
+    plume::VulkanOcclusionPump(pool);
   for (size_t i = 0; i < g_pending.size();) {
     Pending &p = g_pending[i];
     bool excluded_written = true;
@@ -227,7 +301,12 @@ extern "C" REX_FUNC(sub_82D110B0) {
                                [query, blocks = std::move(blocks)]() mutable {
       if (REXCVAR_GET(tw2de_diag_queries))
         FrameDumpNoteLocked(fmt::format("query {:08X} end", query));
-      const int32_t index = ReportLocked();
+      bool last = false;
+      {
+        std::lock_guard lock(g_mutex);
+        last = g_begin.size() == g_begin.count(query);
+      }
+      const int32_t index = ReportLocked(last);
       std::lock_guard lock(g_mutex);
       int32_t begin = -1;
       if (auto it = g_begin.find(query); it != g_begin.end()) {
@@ -243,15 +322,8 @@ extern "C" REX_FUNC(sub_82D110B0) {
       // GetData stays S_FALSE while the block still holds 0xFFFFFEED. A report
       // that cannot be recorded never replaces that sentinel, and the new-game
       // load waits. Finish the query as visible so the wait ends.
-      if (index < 0) {
-        constexpr uint32_t kVisible = 0x00FFFFFFu;
-        for (size_t b = 0; b < blocks.size(); b++) {
-          if (u8 *block = GuestPtr<u8>(blocks[b])) {
-            std::memset(block, 0, 0x40);
-            if (b == 0)
-              std::memcpy(block + 0x10, &kVisible, 4);
-          }
-        }
+      if (index < 0 || (begin < 0 && !IsDeko3D())) {
+        WriteBlocks(blocks, !IsDeko3D() && REXCVAR_GET(tw2de_vk_occlusion) == 1 ? 0u : kVisible);
         return;
       }
       g_pending.push_back({query, std::move(blocks), begin, index, std::move(excluded)});
@@ -274,6 +346,7 @@ REXCVAR_DEFINE_BOOL(tw2de_query_wait_yield, true, "Game/Enhancements",
 
 extern "C" REX_FUNC(sub_82D11360) {
   const uint32_t lr = uint32_t(ctx.lr);
+  const u32 query = ctx.r3.u32;
   if (tw2de::renut_gpu::Active())
     Resolve();
   __imp__sub_82D11360(ctx, base);
@@ -308,6 +381,9 @@ extern "C" REX_FUNC(sub_82D11360) {
     std::this_thread::yield();
   else
     std::this_thread::sleep_for(std::chrono::microseconds(50));
+  if (g_vk_pool.load(std::memory_order_relaxed) &&
+      std::chrono::steady_clock::now() - s_wait_start > std::chrono::milliseconds(200))
+    ResolveVisible(query);
 }
 
 // TW2 (2026-11-27, from fnxf_xiii_2): the renderer's own full-screen draws (render/draw.cpp: the depth resolve, the
@@ -325,6 +401,14 @@ void OcclusionQueriesExcludeBeginLocked() {
       return;
   }
   g_exclude_begin = ReportLocked();
+}
+
+// A new command list was begun while a query is open: Vulkan's count goes on in it.
+void OcclusionQueriesResumeLocked() {
+  if (g_tw2_open_queries <= 0 || !g_vk_pool.load(std::memory_order_relaxed))
+    return;
+  if (plume::RenderCommandList *cmd = State().command_list)
+    cmd->writeSamplesPassed(g_pool.get(), kVkResume);
 }
 
 void OcclusionQueriesExcludeEndLocked() {

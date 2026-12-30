@@ -86,6 +86,8 @@ Settings are saved in `/switch/tw2de_settings.ini`, next to the NRO. Saves and a
 
 On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). They were tested in handheld mode only; docked mode has not been tested. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
 
+On Switch 2, the 3D scene uses the resolution chosen for the mode the game is started in. If you dock or undock the console while playing, restart the game to apply the other mode's resolution.
+
 An existing `tw2de_settings.ini` keeps its own values after an update. To get the new defaults, choose **Reset settings** in the startup menu.
 
 The Switch 2 build uses six CPU cores by default. To go back to three, put these lines in `/switch/tw2de.toml`:

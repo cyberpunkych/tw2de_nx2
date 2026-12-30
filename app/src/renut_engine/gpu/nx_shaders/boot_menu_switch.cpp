@@ -50,6 +50,7 @@
 // language.ini name, cpu/tw2de_lang_pack.h): choosing one sets tw2de_lang to it and the game's language to the
 // pack's base; the menu's text is then the pack's [port] menu_* strings (its base language's where one is missing).
 #include "renut_engine/gpu/nx_shaders/boot_menu_switch.h"
+#include "renut_engine/gpu/backend/backend.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -1308,8 +1309,13 @@ void Apply(const Settings &settings) {
   // sizes); the page with the smaller one draws its level of it (render/dynamic_resolution.cpp: 1280x720 of
   // 1920x1080 is level 20; the game's own 1280x672 next to a larger row is the nearest level in pixels, 1248x702).
   // It was this page's resolution for the whole run.
+  // Only deko3d draws a page's level of a larger scene (render/dynamic_resolution.cpp). On Vulkan the scene is made
+  // at the resolution of the page of the mode the game starts in: with the larger one, 1280x672 in hand was drawn at
+  // the Docked page's 1920x1080. Docking in play keeps the size until the next start.
+  const bool levels = renut::gpu::IsDeko3D();
   const int scene_row = std::clamp(
-      std::max(settings.mode[kHandheld].resolution, settings.mode[kDocked].resolution), 0, kResolutionCount - 1);
+      levels ? std::max(settings.mode[kHandheld].resolution, settings.mode[kDocked].resolution) : s.resolution, 0,
+      kResolutionCount - 1);
   if (kGameVideoFixed && !kGameResolutionFixed && REXCVAR_GET(tw2de_scene_width) == 0) {
     // TW2 (2026-11-14): the game's viewport at the row's size; the "1280x720" row is the game's own (0: untouched).
     // A size set in the toml (a test) is left alone.
@@ -1354,9 +1360,10 @@ void Apply(const Settings &settings) {
   tw2de::console_mode::SetPages(page(settings.mode[kHandheld]), page(settings.mode[kDocked]), docked);
   REXLOG_INFO("[menu] Xbox controller layout: {}", settings.xbox_layout ? "yes (the face buttons by position)"
                                                                         : "no (the face buttons by letter)");
-  REXLOG_INFO("[menu] settings ({} mode now): language {} (Xbox language {}), the scene {} (the larger of the two "
-              "pages' resolutions), anti-aliasing {}, upscaler {} (tw2de_renut_upscale_filter {})",
+  REXLOG_INFO("[menu] settings ({} mode now): language {} (Xbox language {}), the scene {} ({}), "
+              "anti-aliasing {}, upscaler {} (tw2de_renut_upscale_filter {})",
               docked ? "docked" : "handheld", language.key, language.xbox, kResolutions[scene_row],
+              levels ? "the larger of the two pages' resolutions" : "this mode's page",
               kGameVideoFixed && aa != kAaFsr3 ? (aa == 0 ? "off" : "FXAA") : kAa[aa],
               aa == kAaFsr3 ? "FSR 3.1" : !usable ? "bilinear" : kUpscalers[std::clamp(settings.upscaler, 0, 2)], filter);
   for (int m = 0; m < 2; ++m) {

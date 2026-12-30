@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <unordered_map>
 
 #if defined(__SWITCH__)
@@ -3261,7 +3262,22 @@ namespace plume {
 
     // VulkanQueryPool
 
-    VulkanQueryPool::VulkanQueryPool(VulkanDevice *device, uint32_t queryCount) {
+    // Vulkan counts samples only between a begin and an end inside one render pass. The caller wants deko3d's
+    // running counter: a report's value, two of which are subtracted. Each stretch of draws in a render pass is one
+    // query (a segment); segments and reports are kept in recording order and added up as the GPU finishes them.
+    struct VulkanQueryPool::Occlusion {
+        static constexpr uint32_t Segments = 8192, Block = 1024;
+        struct Event { bool report; uint32_t index; };
+        std::mutex mutex;
+        std::deque<Event> events;
+        volatile uint64_t *reports = nullptr;  // pairs: value, written
+        uint64_t total = 0;
+        uint32_t next = 0;
+        uint32_t resetBlock = 0;  // the last block reset (half the ring ahead of 'next')
+    };
+    static bool OcclusionPrecise = false;
+
+    VulkanQueryPool::VulkanQueryPool(VulkanDevice *device, uint32_t queryCount, VkQueryType type) {
         assert(device != nullptr);
         assert(queryCount > 0);
 
@@ -3269,7 +3285,7 @@ namespace plume {
 
         VkQueryPoolCreateInfo createInfo = {};
         createInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-        createInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        createInfo.queryType = type;
         createInfo.queryCount = queryCount;
         
         VkResult res = vkCreateQueryPool(device->vk, &createInfo, nullptr, &vk);
@@ -3395,6 +3411,8 @@ namespace plume {
 
     void VulkanCommandList::begin() {
         resetStateCache();
+        occlusionPool = nullptr;
+        occlusionSlot = -1;
 #if defined(__SWITCH2__)
         hostReadbackPending = false;
 #endif
@@ -3565,12 +3583,14 @@ namespace plume {
 
     void VulkanCommandList::drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation) {
         checkActiveRenderPass();
+        beginOcclusionSegment();
 
         vkCmdDraw(vk, vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
     }
     
     void VulkanCommandList::drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation, int32_t baseVertexLocation, uint32_t startInstanceLocation) {
         checkActiveRenderPass();
+        beginOcclusionSegment();
 
         vkCmdDrawIndexed(vk, indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation, startInstanceLocation);
     }
@@ -4249,6 +4269,9 @@ namespace plume {
         assert(queryPool != nullptr);
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
+        if (interfaceQueryPool->occlusion) {
+            endActiveRenderPass();
+        }
         vkCmdResetQueryPool(vk, interfaceQueryPool->vk, queryFirstIndex, queryCount);
     }
 
@@ -4257,6 +4280,92 @@ namespace plume {
 
         const VulkanQueryPool *interfaceQueryPool = static_cast<const VulkanQueryPool *>(queryPool);
         vkCmdWriteTimestamp(vk, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, interfaceQueryPool->vk, queryIndex);
+    }
+
+    void VulkanCommandList::writeSamplesPassed(const RenderQueryPool *queryPool, uint32_t queryIndex) {
+        const VulkanQueryPool *pool = static_cast<const VulkanQueryPool *>(queryPool);
+        if (pool == nullptr || !pool->occlusion) {
+            return;
+        }
+        endOcclusionSegment();
+        VulkanQueryPool::Occlusion &o = *pool->occlusion;
+        // A block is reset half a ring before its queries are used again, so the CPU cannot take the older result
+        // of a slot whose reset the GPU has not reached.
+        const uint32_t blocks = o.Segments / o.Block;
+        const uint32_t ahead = (o.next / o.Block + blocks / 2) % blocks;
+        if (ahead != o.resetBlock) {
+            endActiveRenderPass();
+            vkCmdResetQueryPool(vk, pool->vk, ahead * o.Block, o.Block);
+            o.resetBlock = ahead;
+        }
+        if ((queryIndex & OcclusionResume) == 0) {
+            std::lock_guard<std::mutex> lock(o.mutex);
+            o.events.push_back({ true, queryIndex & OcclusionIndexMask });
+        }
+        occlusionPool = (queryIndex & OcclusionStop) ? nullptr : pool;
+    }
+
+    void VulkanCommandList::beginOcclusionSegment() {
+        if (occlusionPool == nullptr || occlusionSlot >= 0) {
+            return;
+        }
+        VulkanQueryPool::Occlusion &o = *occlusionPool->occlusion;
+        occlusionSlot = int32_t(o.next);
+        o.next = (o.next + 1) % o.Segments;
+        vkCmdBeginQuery(vk, occlusionPool->vk, uint32_t(occlusionSlot), OcclusionPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    }
+
+    void VulkanCommandList::endOcclusionSegment() {
+        if (occlusionSlot < 0) {
+            return;
+        }
+        vkCmdEndQuery(vk, occlusionPool->vk, uint32_t(occlusionSlot));
+        VulkanQueryPool::Occlusion &o = *occlusionPool->occlusion;
+        {
+            std::lock_guard<std::mutex> lock(o.mutex);
+            o.events.push_back({ false, uint32_t(occlusionSlot) });
+        }
+        occlusionSlot = -1;
+    }
+
+    std::unique_ptr<RenderQueryPool> CreateVulkanOcclusionPool(RenderDevice *device, volatile uint64_t *reports) {
+        auto pool = std::make_unique<VulkanQueryPool>(static_cast<VulkanDevice *>(device), VulkanQueryPool::Occlusion::Segments, VK_QUERY_TYPE_OCCLUSION);
+        if (pool->vk == VK_NULL_HANDLE) {
+            return nullptr;
+        }
+        pool->occlusion = std::make_unique<VulkanQueryPool::Occlusion>();
+        pool->occlusion->reports = reports;
+        pool->occlusion->resetBlock = VulkanQueryPool::Occlusion::Segments / VulkanQueryPool::Occlusion::Block / 2;
+        return pool;
+    }
+
+    bool VulkanOcclusionPrecise() {
+        return OcclusionPrecise;
+    }
+
+    void VulkanOcclusionPump(RenderQueryPool *queryPool) {
+        VulkanQueryPool *pool = static_cast<VulkanQueryPool *>(queryPool);
+        VulkanQueryPool::Occlusion &o = *pool->occlusion;
+        std::lock_guard<std::mutex> lock(o.mutex);
+        while (!o.events.empty()) {
+            const VulkanQueryPool::Occlusion::Event e = o.events.front();
+            if (e.report) {
+                o.reports[e.index * 2] = o.total;
+                std::atomic_thread_fence(std::memory_order_release);
+                o.reports[e.index * 2 + 1] = 1;
+            }
+            else {
+                uint64_t value[2] = {};
+                const VkResult res = vkGetQueryPoolResults(pool->device->vk, pool->vk, e.index, 1, sizeof(value), value, sizeof(value),
+                                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                if ((res != VK_SUCCESS && res != VK_NOT_READY) || value[1] == 0) {
+                    return;
+                }
+                // Without precise counts any passed sample may read as 1; the game ignores counts of 20 and below.
+                o.total += OcclusionPrecise ? value[0] : (value[0] ? 1000000u : 0u);
+            }
+            o.events.pop_front();
+        }
     }
 
     void VulkanCommandList::checkActiveRenderPass() {
@@ -4276,6 +4385,7 @@ namespace plume {
 
     void VulkanCommandList::endActiveRenderPass() {
         if (activeRenderPass != VK_NULL_HANDLE) {
+            endOcclusionSegment();
             vkCmdEndRenderPass(vk);
             activeRenderPass = VK_NULL_HANDLE;
         }
@@ -4689,6 +4799,7 @@ namespace plume {
         deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         deviceFeatures.pNext = featuresChain;
         vkGetPhysicalDeviceFeatures2(physicalDevice, &deviceFeatures);
+        OcclusionPrecise = deviceFeatures.features.occlusionQueryPrecise == VK_TRUE;
 
         void *createDeviceChain = nullptr;
         VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipelineFeatures = {};

@@ -9,6 +9,7 @@
 
 #include "plume_render_interface.h"
 
+#include <memory>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -318,12 +319,20 @@ namespace plume {
         bool contains(const VulkanTexture *attachment) const;
     };
 
+    // writeSamplesPassed on a pool of CreateVulkanOcclusionPool: the report's index and what follows it.
+    constexpr uint32_t OcclusionStop = 0x80000000u;    // no samples are wanted after this report
+    constexpr uint32_t OcclusionResume = 0x40000000u;  // no report: a new command list goes on counting
+    constexpr uint32_t OcclusionIndexMask = 0x3FFFFFFFu;
+
     struct VulkanQueryPool : RenderQueryPool {
         VulkanDevice *device = nullptr;
         std::vector<uint64_t> results;
         VkQueryPool vk = VK_NULL_HANDLE;
 
-        VulkanQueryPool(VulkanDevice *device, uint32_t queryCount);
+        struct Occlusion;
+        std::unique_ptr<Occlusion> occlusion;  // set for a pool made by CreateVulkanOcclusionPool only
+
+        VulkanQueryPool(VulkanDevice *device, uint32_t queryCount, VkQueryType type = VK_QUERY_TYPE_TIMESTAMP);
         virtual ~VulkanQueryPool() override;
         virtual void queryResults() override;
         virtual const uint64_t *getResults() const override;
@@ -411,6 +420,11 @@ namespace plume {
         void discardTexture(const RenderTexture* texture) override;
         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
+        void writeSamplesPassed(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
+        void beginOcclusionSegment();
+        void endOcclusionSegment();
+        const VulkanQueryPool *occlusionPool = nullptr;  // samples are being counted into this pool
+        int32_t occlusionSlot = -1;                      // the Vulkan query open in the active render pass
         void checkActiveRenderPass();
         void resetStateCache();
         void endActiveRenderPass();
