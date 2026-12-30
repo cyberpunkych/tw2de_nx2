@@ -73,6 +73,7 @@
 #include <rex/system/flags.h>  // user_language
 #include <rex/ui/switch_saltynx.h>  // tw2de (2026-11-07): Reverse-NX's mode (BaseMode)
 
+#include "renut_engine/frame_interval.h"  // k40Fps
 #include "renut_engine/console_mode.h"  // tw2de (2026-12-02): both modes' pages for the run
 #include "renut_engine/gpu/tw2de_renut_tuning.h"  // NextToExecutable
 #include "renut_engine/gpu/nx_shaders/early_exit.h"
@@ -124,7 +125,7 @@ constexpr int kDefaultResolution = 1;
 
 // tw2de (2026-11-07): the graphics settings of one console mode (the Handheld and Docked settings pages).
 struct Profile {
-  int interval = 2;   // 1-4
+  int interval = 2;   // 1-4, or k40Fps on Switch 2
   // tw2de (2026-11-10): 1 by default: FF XIII-2's own 3D scene is 1280x720 (its start-up parameters, sub_82913BA8:
   // +24/+28 1280 x 720, where FF XIII's had 1024 x 576).
   // kResolutions. TW2 (2026-11-14): 0 = 1024x576, 1 = 1280x672 (the game's own, the default), 2 = 1280x720,
@@ -211,6 +212,35 @@ constexpr const char *kRes720Notes[] = {
 };
 static_assert(sizeof(kRes720Notes) / sizeof(kRes720Notes[0]) == sizeof(kLanguages) / sizeof(kLanguages[0]),
               "a 1280x720 note for each language");
+
+#if defined(__SWITCH2__)
+// The 40 FPS mode's value and note in the Frame interval row (kLanguages' order).
+struct Mode40Text {
+  const char *value, *note;
+};
+constexpr Mode40Text kMode40Texts[] = {
+    {"40 fps (120 Hz)", "40 fps on a 120 Hz display: each frame for three refreshes. 30 fps on a 60 Hz display."},
+    {"40 fps (120 Hz)",
+     "40 fps auf einem 120-Hz-Bildschirm: jedes Bild für drei Aktualisierungen. 30 fps auf einem 60-Hz-Bildschirm."},
+    {"40 i/s (120 Hz)",
+     "40 i/s sur un écran 120 Hz : chaque image pendant trois rafraîchissements. 30 i/s sur un écran 60 Hz."},
+    {"40 fps (120 Hz)",
+     "40 fps en una pantalla de 120 Hz: cada fotograma durante tres refrescos. 30 fps en una pantalla de 60 Hz."},
+    {"40 fps (120 Hz)",
+     "40 fps su uno schermo a 120 Hz: ogni fotogramma per tre aggiornamenti. 30 fps su uno schermo a 60 Hz."},
+    {"40 kl./s (120 Hz)",
+     "40 kl./s na ekranie 120 Hz: każda klatka przez trzy odświeżenia. 30 kl./s na ekranie 60 Hz."},
+    {"40 sn./s (120 Hz)", "40 sn./s na obrazovce 120 Hz: každý snímek po tři obnovení. 30 sn./s na obrazovce 60 Hz."},
+    {"40 fps (120 Hz)", "40 fps 120 Hz-es képernyőn: minden képkocka három frissítésig. 60 Hz-es képernyőn 30 fps."},
+    {"40 кадр/с (120 Гц)", "40 кадр/с на экране 120 Гц: каждый кадр три обновления. На экране 60 Гц: 30 кадр/с."},
+    {"40 fps (120 Hz)", "120 Hzの画面では40 fps:1フレームを3回の更新の間表示。60 Hzの画面では30 fps。"},
+    {"40 fps (120 Hz)", "在 120 Hz 螢幕上為 40 fps:每幀顯示 3 次更新。在 60 Hz 螢幕上為 30 fps。"},
+    {"40 fps (120 Hz)", "120 Hz ekranda 40 fps: her kare üç yenileme boyunca. 60 Hz ekranda 30 fps."},
+};
+static_assert(sizeof(kMode40Texts) / sizeof(kMode40Texts[0]) == sizeof(kLanguages) / sizeof(kLanguages[0]),
+              "a 40 FPS text for each language");
+const Mode40Text &Mode40TextOf(int base) { return kMode40Texts[std::clamp(base, 0, kLanguageCount - 1)]; }
+#endif
 
 // TW2 (2026-11-12): the game's languages, each listed when its text file is in the game's folder (assets/Data/
 // <file>0.w2strings): the game's code (tw2de_game_language, cpu/tw2de_language.cpp), the Xbox language for
@@ -1193,7 +1223,13 @@ bool Load(Settings &s) {
     for (int m = first; m <= last; m++) {
       Profile &p = s.mode[m];
       if (key == "interval") {
-        p.interval = std::clamp(std::atoi(value.c_str()), 1, 4);
+        if (p.interval != tw2de::frame_interval::k40Fps)
+          p.interval = std::clamp(std::atoi(value.c_str()), 1, 4);
+#if defined(__SWITCH2__)
+      } else if (key == "40fps") {
+        if (value == "on")
+          p.interval = tw2de::frame_interval::k40Fps;
+#endif
       } else if (key == kResolutionKey) {  // TW2: "scene" (an old file's "resolution = 1280x720" meant the game's own)
         p.resolution = std::min(IndexOf(kResolutions, kResolutionCount, value, 1), kResolutionMenuCount - 1);
       } else if (key == "dynres") {
@@ -1246,8 +1282,12 @@ void Save(const Settings &s) {
     const Profile &p = s.mode[m];
     const char *k = kModeKeys[m];
     const std::string dynres = p.dynres ? std::to_string(p.dynres) : std::string("off");
-    std::fprintf(f, "%s_interval = %d\n%s_%s = %s\n%s_dynres = %s\n", k, p.interval, k, kResolutionKey,
+    // The 40 FPS mode in a line of its own: a build without it reads 30 FPS.
+    const bool fps40 = p.interval == tw2de::frame_interval::k40Fps;
+    std::fprintf(f, "%s_interval = %d\n%s_%s = %s\n%s_dynres = %s\n", k, fps40 ? 2 : p.interval, k, kResolutionKey,
                  kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)], k, dynres.c_str());
+    if (fps40)
+      std::fprintf(f, "%s_40fps = on\n", k);
   }
   std::fclose(f);
   std::remove(path.c_str());
@@ -1536,7 +1576,11 @@ std::string UnlockDate(uint64_t filetime, const char *format) {
   return out;
 }
 
-std::string IntervalText(const Strings &t, int n) {
+std::string IntervalText(const Strings &t, int n, [[maybe_unused]] int base) {
+#if defined(__SWITCH2__)
+  if (n == tw2de::frame_interval::k40Fps)
+    return Mode40TextOf(base).value;
+#endif
   char text[96];
   std::snprintf(text, sizeof(text), t.interval_value, n, 60 / n);
   return text;
@@ -1639,7 +1683,17 @@ bool ShowMenu(Settings &s, PadState &pad) {
         const int step = (down & HidNpadButton_AnyRight) ? 1 : (down & HidNpadButton_AnyLeft) ? -1 : 0;
         if (step) {
           switch (SubRowAt(sub, sub_selected)) {
-          case kSubInterval: p.interval = (p.interval - 1 + 4 + step) % 4 + 1; break;
+          case kSubInterval: {
+#if defined(__SWITCH2__)
+            constexpr int kChoices[] = {1, tw2de::frame_interval::k40Fps, 2, 3, 4};
+#else
+            constexpr int kChoices[] = {1, 2, 3, 4};
+#endif
+            constexpr int count = int(sizeof(kChoices) / sizeof(kChoices[0]));
+            const int at = int(std::find(kChoices, kChoices + count, p.interval) - kChoices) % count;
+            p.interval = kChoices[(at + count + step) % count];
+            break;
+          }
           case kSubResolution:
             if (kGameResolutionFixed)
               break;
@@ -1780,7 +1834,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
         } else {
           const Profile &p = s.mode[sub];
           m.title = sub == kDocked ? t.docked : t.handheld;
-          m.rows.push_back({t.interval, IntervalText(t, p.interval), true});
+          m.rows.push_back({t.interval, IntervalText(t, p.interval, g_choices[s.language].base), true});
           m.rows.push_back({t.resolution,
                             kGameResolutionFixed ? "1280x672" : kResolutions[std::clamp(p.resolution, 0, kResolutionCount - 1)],
                             !kGameResolutionFixed});
@@ -1791,7 +1845,13 @@ bool ShowMenu(Settings &s, PadState &pad) {
         }
         m.selected = sub_selected;
         switch (SubRowAt(sub, sub_selected)) {
-        case kSubInterval: m.note = t.note_interval; break;
+        case kSubInterval:
+          m.note = t.note_interval;
+#if defined(__SWITCH2__)
+          if (s.mode[sub].interval == tw2de::frame_interval::k40Fps)
+            m.note = Mode40TextOf(g_choices[s.language].base).note;
+#endif
+          break;
         case kSubResolution: {
           const Profile &p = s.mode[sub];
           m.note = p.resolution == kRes1080 ? t.note_res_1080 : p.resolution == kRes900 ? t.note_res_900

@@ -19,7 +19,7 @@ The original Switch version was confirmed fully playable: https://github.com/rec
 
 A settings menu at the first start (smash A button after launching homebrew to show it again), with separate graphics settings for handheld and docked:
 
-- Frame interval: 1 to 4 display refreshes a frame (2, the default, is 30 FPS; 1 is 60 FPS at 60 Hz)
+- Frame interval: 1 to 4 display refreshes a frame (2, the default, is 30 FPS; 1 is 60 FPS at 60 Hz); on Switch 2 also 40 FPS at 120 Hz
 - Resolution of the 3D scene: 1024x576, 1280x672 (the game's own, the default on the original Switch), 1280x720, 1600x900, 1920x1080 (the default on Switch 2)
 - Anti-aliasing: off, FXAA (the game's own, the default) or FSR 3.1
 - Upscaler: bilinear (the default), Lanczos or FSR 1
@@ -85,6 +85,8 @@ Game files are not included in the repository or in releases. The NRO needs the 
 Settings are saved in `/switch/tw2de_settings.ini`, next to the NRO. Saves and achievements are stored in `/switch/tw2de_nx/User/`. Keep that folder when updating the NRO.
 
 On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). They were tested in handheld mode only; docked mode has not been tested. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
+
+On Switch 2, the **40 fps (120 Hz)** choice in the same row holds the game to 40 FPS on a 120 Hz display, showing each frame for three refreshes. On a 60 Hz display this choice runs at 30 FPS. At 1920x1080 the game may not hold 40 FPS in every scene, so a lower resolution may be needed. This mode has not been fully tested. If it causes trouble, go back to frame interval 2 (30 FPS).
 
 On Switch 2, the 3D scene uses the resolution chosen for the mode the game is started in. If you dock or undock the console while playing, restart the game to apply the other mode's resolution.
 

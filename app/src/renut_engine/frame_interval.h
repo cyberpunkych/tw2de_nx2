@@ -22,6 +22,15 @@ uint32_t SwapInterval(bool vsync);
 // on the game thread after submitting the current frame.
 void LimitVulkanGameFrame();
 
+// Switch 2: tw2de_frame_interval 40 is the 40 FPS mode: the display at 120 Hz, each frame shown for 3 refreshes.
+// Where the display stays at 60 Hz the same mode runs at 30 FPS.
+constexpr int k40Fps = 40;
+// Render thread, before each present: asks the window for the 40 FPS mode's rates and follows the display's.
+// Does nothing while the mode is off and was not on.
+void ApplyDisplayRate();
+// The frame time of the 40 FPS mode in ns (25 ms at 120 Hz, 33.3 ms at 60 Hz); 0 when the mode is off.
+uint64_t Mode40PeriodNs();
+
 // A prerendered movie (.wmp) is open (the SDK counts its file objects).
 bool MoviePlaying();
 

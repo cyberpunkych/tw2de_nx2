@@ -21,7 +21,7 @@ namespace tw2de::console_mode {
 
 // A mode's page, as the renderer needs it.
 struct Page {
-  int interval = 0;  // tw2de_frame_interval's value: 1-4 refreshes a frame
+  int interval = 0;  // tw2de_frame_interval's value: 1-4 refreshes a frame, or 40 (Switch 2: the 40 FPS mode)
   // tw2de (2026-12-03): the 3D scene's size as the page's Resolution row has it: 1024x576, 1280x672 (the game's
   // own), 1280x720, 1600x900 or 1920x1080.
   int width = 0, height = 0;

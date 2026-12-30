@@ -24,17 +24,27 @@
 #include <mutex>
 #include <thread>
 #include "renut_engine/perf/frame_stats.h"
+#if defined(__SWITCH2__)
+#include <switch.h>
+#endif
 
 REXCVAR_DECLARE(bool, renut_vsync);
 
 // TW2 (2026-11-14): 1-4, default 2 (was 0-4, 0 = "the game's lock": PaceSwap in device.cpp held each Swap to the
 // presentation interval the game asked D3D for, as the Xbox 360's GPU did). TW2 has no limiter in its engine
 // (60.0 fps in its movies and menus at interval 1, tw2de_226.log), so the swap interval below is the whole frame limiter.
+#if defined(__SWITCH2__)
+#define TW2DE_INTERVAL_40_TEXT ". 40 = 40 fps on a 120 Hz display (30 fps on a 60 Hz one)"
+#define TW2DE_INTERVAL_MAX 40
+#else
+#define TW2DE_INTERVAL_40_TEXT ""
+#define TW2DE_INTERVAL_MAX 4
+#endif
 REXCVAR_DEFINE_INT32(tw2de_frame_interval, 2, "Game/Enhancements",
                      "The frame rate as display refreshes a frame (the boot menu's \"Frame interval\"): the display's "
                      "swap interval, the game's only frame limiter. 1 = every refresh (60 fps at 60 Hz), 2 = every second "
-                     "(30), 3 (20), 4 (15)")
-    .range(1, 4);
+                     "(30), 3 (20), 4 (15)" TW2DE_INTERVAL_40_TEXT)
+    .range(1, TW2DE_INTERVAL_MAX);
 
 namespace rex::system {
 int OpenMovieFiles();  // sdk/src/system/xfile.cpp
@@ -44,8 +54,15 @@ namespace tw2de::frame_interval {
 
 namespace {
 int Setting() {
+#if defined(__SWITCH2__)
+  if (REXCVAR_GET(tw2de_frame_interval) == k40Fps)
+    return k40Fps;
+#endif
   return std::clamp(REXCVAR_GET(tw2de_frame_interval), 1, 4);
 }
+
+// Switch 2, the 40 FPS mode: the window holds each frame 1/40 s (the display runs at 120 Hz).
+std::atomic<bool> g_window_at_40{false};
 
 // tw2de (2026-10-29): a display at 60 Hz (59-61): a movie paced by the display's swap interval 2 (below).
 // tw2de (2026-11-07): and at 90 Hz (89-91) interval 3, at 120 Hz (118-122) interval 4: 30 fps the same way.
@@ -103,6 +120,8 @@ uint32_t GameVblanks() {
   // fps; at another refresh it runs at the display's rate (above).
   if (MoviePlaying())
     return 1u;
+  if (Setting() == k40Fps)
+    return 2u;
   return uint32_t(Setting());
 }
 
@@ -119,7 +138,86 @@ uint32_t SwapInterval(bool vsync) {
   // finished near a refresh was shown at that one or the next by chance: uneven frames when the game was fast (a
   // higher CPU clock made it worse). Checked on the console: frame pacing even at the higher CPU clock.
   // TW2 (2026-11-14): this is the frame limiter (no game lock, no PaceSwap). renut_vsync off: no wait at all.
+  if (vsync && Setting() == k40Fps)
+    return 1u;  // the window's frame rates pace it (ApplyDisplayRate)
   return vsync ? uint32_t(Setting()) : 0u;
+}
+
+uint64_t Mode40PeriodNs() {
+  if (Setting() != k40Fps)
+    return 0;
+  return g_window_at_40.load(std::memory_order_relaxed) ? 25'000'000ull : 33'333'333ull;
+}
+
+// Switch 2, the 40 FPS mode: the window asks for 120 Hz and holds each frame 1/40 s, three
+// refreshes. On a display that stays at 60 Hz it holds each frame 1/30 s. VRR is allowed, as libounce advises.
+// A movie keeps the 60 fps it has in the other modes: the window then takes a frame at any refresh, which keeps the
+// 120 Hz request (60 in its place would withdraw it), and LimitVulkanGameFrame holds the game to 60.
+void ApplyDisplayRate() {
+#if defined(__SWITCH2__)
+  enum Rate { kOff, kPlay, kMovie };
+  using Clock = std::chrono::steady_clock;
+  static Rate applied = kOff;
+  static Clock::time_point next_query{};
+  static uint64_t logged = ~0ull;
+  static int logs = 0;
+  Rate want = kOff;
+  if (Setting() == k40Fps && REXCVAR_GET(renut_vsync))
+    want = MoviePlaying() ? kMovie : kPlay;
+  if (want == kOff && applied == kOff)
+    return;
+  const auto now = Clock::now();
+  if (want == applied && now < next_query)
+    return;
+  next_query = now + std::chrono::milliseconds(250);
+  NWindow *window = nwindowGetDefault();
+  Vi2Display *display = nullptr;
+  if (!window || R_FAILED(nwindowGetVi2Display(window, &display)) || !display) {
+    if (logs++ == 0)
+      REXLOG_WARN("[hz] no VI2 display: the 40 FPS mode runs at 30 FPS");
+    g_window_at_40.store(false, std::memory_order_relaxed);
+    return;
+  }
+  if (want != applied) {
+    Result rc;
+    if (want == kOff)
+      rc = nwindowSetSwapInterval(window, 1);
+    else if (want == kMovie)
+      rc = nwindowSetFrameRates(window, 0, 0, true);
+    else
+      rc = nwindowSetFrameRates(window, 40, 30, true);
+    applied = want;
+    if (logs < 64) {
+      ++logs;
+      REXLOG_INFO("[hz] 40 FPS mode: {}, rc 0x{:X}",
+                  want == kOff ? "off" : want == kMovie ? "movie, up to 60 FPS" : "on", rc);
+    }
+    if (want == kOff) {
+      g_window_at_40.store(false, std::memory_order_relaxed);
+      logged = ~0ull;
+      return;
+    }
+  }
+  u32 hz = 0;
+  bool vrr = false;
+  u16 num = 0, den = 0;
+  const Result rc = vi2QueryDisplayRefreshRate(display, &hz, &vrr);
+  nwindowGetPresentInterval(window, &num, &den);
+  // The interval the driver presents with, so that the limiter and the display agree.
+  if (want == kPlay)
+    g_window_at_40.store(num == 1 && den == 40, std::memory_order_relaxed);
+  const uint64_t key = uint64_t(hz) << 40 | uint64_t(vrr) << 32 | uint64_t(num) << 16 | den;
+  if (key != logged) {
+    logged = key;
+    if (logs < 64) {
+      ++logs;
+      Vi2DisplayModeCapability caps{};
+      vi2QueryDisplayModeCapability(display, &caps);
+      REXLOG_INFO("[hz] display {} Hz (rc 0x{:X}), VRR {}, present interval {}/{} s, capabilities 0x{:X}", hz, rc,
+                  vrr ? "on" : "off", num, den, uint64_t(caps.refresh_rates));
+    }
+  }
+#endif
 }
 
 void LimitVulkanGameFrame() {
@@ -128,8 +226,18 @@ void LimitVulkanGameFrame() {
   static Clock::time_point deadline{};
   static uint32_t previous = 0;
   std::lock_guard lock(mutex);
-  const uint32_t interval = SwapInterval(REXCVAR_GET(renut_vsync));
-  if (interval <= 1 || MoviePlaying()) {
+  uint32_t interval = SwapInterval(REXCVAR_GET(renut_vsync));
+  uint64_t period40 = 0;
+  if (interval != 0 && (period40 = Mode40PeriodNs()) != 0) {
+    if (MoviePlaying()) {
+      period40 = 16'666'667ull;
+      interval = 100u;
+    } else {
+      interval = period40 == 25'000'000ull ? 101u : 102u;
+      // The display holds frames too, so the limiter runs 0.4 % slower: a queue of finished frames drains.
+      period40 += period40 / 250;
+    }
+  } else if (interval <= 1 || MoviePlaying()) {
     deadline = {};
     previous = 0;
     return;
@@ -137,12 +245,15 @@ void LimitVulkanGameFrame() {
   uint64_t refresh = display_sync::RefreshPeriodNs();
   if (!refresh)
     refresh = 16'666'667;
-  const auto period = std::chrono::nanoseconds(refresh * interval);
+  const auto period = std::chrono::nanoseconds(period40 ? period40 : refresh * interval);
   const auto start = Clock::now();
   if (previous != interval || deadline == Clock::time_point{}) {
     previous = interval;
     deadline = start;
-    REXLOG_INFO("[interval] Vulkan software limiter: {} FPS", 60 / interval);
+    if (period40)
+      REXLOG_INFO("[interval] Vulkan software limiter: {:.2f} FPS (40 FPS mode)", 1e9 / double(period40));
+    else
+      REXLOG_INFO("[interval] Vulkan software limiter: {} FPS", 60 / interval);
     return;
   }
   const auto target = deadline + period;

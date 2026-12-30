@@ -2,7 +2,7 @@
 
 Русская версия: [PORTING.ru.md](PORTING.ru.md)
 
-Standalone note for the repository `cyberpunkych/tw2de_nx2`. It repeats the shared process, so you need no other file. Written on 2026-12-30 from the project notes, then checked against the source at `e98bab1f` and the console logs. The occlusion and scene resolution fixes of `switch2-v0.1.2` were added later the same day.
+Standalone note for the repository `cyberpunkych/tw2de_nx2`. It repeats the shared process, so you need no other file. Written on 2026-12-30 from the project notes, then checked against the source at `e98bab1f` and the console logs. The occlusion and scene resolution fixes of `switch2-v0.1.2` were added later the same day. The 40 FPS mode of `switch2-v0.1.3` was added that evening.
 
 This is a handoff for an agent that will port a similar game: a static recompilation of an Xbox 360 title, or another large engine with a guest address space and translated shaders. It records what was done, what broke and why, and what is still unknown.
 
@@ -23,6 +23,7 @@ Evidence labels used in this file:
 | Release this note was first written for (2026-12-30, 02:30 Moscow time) | `switch2-v0.1.1`, commit `e98bab1fb2e12429d4db25b02b63734393955246` |
 | Its NRO | `tw2de-switch2.nro`, 134086773 bytes, SHA-256 `27d325ac4e1c9b7018aeb95879874addc03273f1125f12e4b103417bba30c9ec` |
 | Later release | `switch2-v0.1.2`: occlusion queries counted on Vulkan and the scene resolution of the current mode (section 8). Tested on build `ce716196`. The size and SHA-256 of the released NRO are in its release notes. |
+| Later release | `switch2-v0.1.3`: an optional 40 FPS mode for 120 Hz displays (section 9). The default is still 30 FPS. |
 | Game version | Xbox 360, Title ID `4E4D0855`, Media ID `6FEB834A`, title update 1. PC files do not work: the byte order differs. |
 | Defaults | Handheld, 1920x1080 scene and output, FXAA, bilinear, 30 FPS cap, dynamic resolution off |
 | Measured speed | 29.82-30.00 FPS on 16 camp walks in a 20-minute run, P99 about 36 ms, 17 walk frames over 50 ms, longest 229.90 ms. Build `0540d182`, before the crash fix. |
@@ -294,6 +295,8 @@ tw2de_background_compile_core = 2
 
 On this Vulkan path `setSwapInterval` only turns vsync on or off, so it cannot hold 30 FPS. `LimitVulkanGameFrame` in `frame_interval.cpp` does it in software for frame intervals 2-4, except during movies. We measured every combination of FXAA or no anti-aliasing, a 30 or 60 FPS cap, and 1280x720 or 1920x1080 **output**; the scene was always 1920x1080. The choice was FXAA, 30 FPS and 1920x1080 output: 29.96 FPS, P99 about 36 ms, longest frames 95.9 and 99.5 ms. FXAA or none made no difference to speed. With a 60 FPS cap the game reached only 38-42 FPS, unevenly.
 
+`switch2-v0.1.3` adds an optional 40 FPS mode, taken from another port on the same engine. `ApplyDisplayRate` in `frame_interval.cpp` calls `nwindowSetFrameRates(window, 40, 30, true)`. libounce then asks for 120 Hz, and the Vulkan driver holds each frame for 25 ms, three refreshes, or for 33.3 ms if the display stays at 60 Hz. `LimitVulkanGameFrame` holds the game thread to the same period plus 0.4 %, so that a queue of finished frames drains. During movies the window keeps 120 Hz and the limiter holds 60 FPS. `tw2de_settings.ini` stores the mode as `handheld_40fps = on` or `docked_40fps = on` next to an interval of 2, so older builds read it as 30 FPS. Log lines start with `[hz]`. At a 1920x1080 scene the game ran at 38-42 FPS with a 60 FPS cap, so a steady 40 FPS may need a lower scene resolution.
+
 ### Long frames that remain
 
 In the 20-minute run (build `0540d182`, 16 save reloads and camp walks in 1217 s) the walks held 29.82-30.00 FPS with P99 35.8-36.5 ms. They had 17 frames over 50 ms: usually 96-119 ms, the longest 229.90 ms. There was no crash.
@@ -403,6 +406,7 @@ Optional capture tool: [NX2 Capture](https://github.com/cyberpunkych/NX2Capture)
 
 - The long runs before `switch2-v0.1.1` used two earlier builds: `0540d182` for 20 minutes without the crash fix, and `93a2c18c` for about 21 minutes with it. The released file (`27d325ac`) was played later.
 - The fixes of `switch2-v0.1.2` were tested on build `ce716196`, which has the same code except for a build guard for the original Switch and the level of two log lines. The release notes say whether the released file itself was run.
+- The 40 FPS mode of `switch2-v0.1.3` was not fully tested. The same pacing was measured in another port. The release notes say what was run.
 - The cause of the device loss is likely, not proven. See section 8.
 - Docked mode was not tested. In the source, docked output on Switch 2 is 1280x720.
 - Motion shimmer and FSR 1 against bilinear were not tested.

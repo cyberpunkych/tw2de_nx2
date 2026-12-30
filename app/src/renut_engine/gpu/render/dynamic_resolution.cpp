@@ -180,6 +180,8 @@ int LevelLines(int level) { return LinesOfM(LevelM(level)); }
 
 // The GPU's frame time the frame interval allows, in ms.
 float BudgetMs() {
+  if (const uint64_t mode40 = tw2de::frame_interval::Mode40PeriodNs(); mode40 && !tw2de::frame_interval::MoviePlaying())
+    return float(double(mode40) / 1e6);
   const uint64_t period = tw2de::display_sync::RefreshPeriodNs();
   const double refresh_ms = period ? double(period) / 1e6 : 1000.0 / 60.0;
   const uint32_t vblanks = tw2de::frame_interval::GameVblanks();

@@ -1295,6 +1295,10 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
 #endif
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
+#if defined(__SWITCH2__)
+  if (IsVulkan())
+    tw2de::frame_interval::ApplyDisplayRate();  // the 40 FPS mode
+#endif
   PrepareGameGammaLocked(s);     // tw2de (2026-10-20, tw2de_renut_game_gamma)
 #if defined(__SWITCH2__)
   PrepareFpsOverlayLocked(s);
