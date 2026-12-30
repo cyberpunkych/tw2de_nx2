@@ -58,20 +58,35 @@ import subprocess
 import sys
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-PASSES = ['dead_lr_stores.py --restore',  # tw2de (2026-12-19, from mf2_nx): the other passes see the generator's return-address stores
+PASSES = [# upstream 0.4.0: the late passes' own forms out first
+          'interlocked.py --restore', 'byte_loops.py --restore', 'vec_unaligned_loads.py --restore',
+          'dead_lr_stores.py --restore',  # tw2de (2026-12-19, from mf2_nx): the other passes see the generator's return-address stores
+          'prefetch_ahead.py --restore',
           'vec_byteswap.py', 'vperm_one_source.py', 'float_loads.py', 'vsel_neon.py', 'vec_neon_forms.py',
-          'guest_cas.py', 'msr_fences.py', 'direct_calls.py', 'pch_no_volatile.py', 'loop_barriers.py', 'loop_locals.py', 'leaf_locals.py',
+          'guest_cas.py', 'msr_fences.py',
+          'indirect_calls.py',  # upstream 0.4.0: guarded direct calls (app/indirect_promotions.txt); before direct_calls.py
+          'direct_calls.py', 'pch_no_volatile.py', 'loop_barriers.py',
+          'pch_cold_traps.py',
+          'loop_locals.py', 'leaf_locals.py',
           # tw2de (2026-12-19, from mf2_nx): return-address stores nothing reads left out (REX_LR_DEAD; after direct_calls and
           # the locals where they run)
           'dead_lr_stores.py',
-          'store_cards.py', 'inline_memcalls.py']
+          'store_cards.py', 'inline_memcalls.py',
+          # upstream 0.4.0 (RENUT_VEC_UNALIGNED=0, TW2DE_BYTE_LOOPS=0, TW2DE_INTERLOCKED=0, TW2DE_PREFETCH_AHEAD=0: off)
+          'vec_unaligned_loads.py', 'byte_loops.py', 'interlocked.py', 'prefetch_ahead.py']
+PROMOTIONS = os.path.join(os.path.dirname(TOOLS), 'app', 'indirect_promotions.txt')
+PREFETCH = os.path.join(os.path.dirname(TOOLS), 'app', 'config', 'prefetch_ahead.txt')
 # tw2de (2026-11-12): passes that take their paths as arguments instead of --gen (the pch, or the folder).
 POSITIONAL = {'pch_no_volatile.py': lambda gen: [os.path.join(gen, f) for f in sorted(os.listdir(gen))
                                                  if f.endswith('_pch.h')],
               'loop_barriers.py': lambda gen: [gen],
               'direct_calls.py': lambda gen: ['--redo', '--gen', gen],
               # TW2's memcpy / memset (the default addresses are another game's)
-              'inline_memcalls.py': lambda gen: ['--gen', gen, '--memcpy', '8286C9A0', '--memset', '8286CED0']}
+              'inline_memcalls.py': lambda gen: ['--gen', gen, '--memcpy', '8286C9A0', '--memset', '8286CED0'],
+              'pch_cold_traps.py': lambda gen: [os.path.join(gen, f) for f in sorted(os.listdir(gen))
+                                                if f.endswith('_pch.h')],
+              'indirect_calls.py': lambda gen: ['--gen', gen] + (['--promote', PROMOTIONS] if os.path.isfile(PROMOTIONS)
+                                                                 else [])}
 
 
 def hooks_hash():
@@ -101,9 +116,19 @@ def tree_state(gen):
 def scripts_hash():
     h = hashlib.sha256()
     # tw2de (2026-12-19, from mf2_nx): a pass may carry arguments ('dead_lr_stores.py --restore'): its script's name
-    for name in sorted(set(p.split()[0] for p in PASSES) | {os.path.basename(__file__)}):
+    for name in sorted(set(p.split()[0] for p in PASSES) | {os.path.basename(__file__), 'guest_values.py'}):
         with open(os.path.join(TOOLS, name), 'rb') as f:
             h.update(name.encode() + b'\0' + f.read())
+    for path in (PROMOTIONS, PREFETCH):
+        if os.path.isfile(path):
+            with open(path, 'rb') as f:
+                h.update(f.read())
+    for name, default in (('RENUT_VEC_UNALIGNED', '1'), ('RENUT_VEC_SPLAT_LOAD', '1'), ('RENUT_BYTE_LOOPS', '1'),
+                          ('TW2DE_BYTE_LOOPS', '1'), ('RENUT_INTERLOCKED', '1'), ('TW2DE_INTERLOCKED', '1'),
+                          ('TW2DE_PREFETCH_AHEAD', '1'), ('RENUT_MEMCALLS_MAX', '256')):
+        value = os.environ.get(name, default)
+        if value != default:
+            h.update(('%s=%s' % (name, value)).encode())
     return h.hexdigest()
 
 
@@ -138,7 +163,7 @@ def main():
     pch = open(os.path.join(a.gen, pchs[0]), encoding='utf-8').read()
     for macro in ('REX_BSWAP128', 'REX_SHUFFLE_TABLE', 'REX_VPERM1', 'REX_LOAD_F32', 'REX_VSEL', 'REX_SLLV31',
                   'REX_CVT_SCALED', 'REX_VUPKD3D_COLOR', 'REX_CARD', 'REX_GUEST_VOLATILE', 'REX_LOOP_BARRIER',
-                  'REX_LOOP_LOCAL', 'REX_LEAF_LOCAL', 'REX_MEMCPY_CONST', 'REX_MSR_FENCE', 'REX_LR_DEAD'):
+                  'REX_LOOP_LOCAL', 'REX_LEAF_LOCAL', 'REX_MEMCPY_CONST', 'REX_MSR_FENCE', 'REX_LR_DEAD', 'REX_TRAP_ATTR'):
         if '#define ' + macro not in pch and '#define ' + macro + '(' not in pch:
             sys.exit('post_codegen_switch: the pch has no %s after the passes' % macro)
     with open(stamp_path, 'w', encoding='utf-8') as f:

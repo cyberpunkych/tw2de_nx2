@@ -166,6 +166,9 @@ set(TW2DE_SOURCES
     src/cpu/tw2de_switch_ui_core.cpp
     src/cpu/tw2de_render_frame.cpp  # TW2 (2026-11-12): the render thread's refresh frames (the black frames)
     src/cpu/tw2de_native_reverb.cpp  # TW2 (2026-11-14): FMOD's reverb (sub_82968720) as native code
+    src/cpu/tw2de_native_mix.cpp  # upstream 0.4.0: FMOD's gain loops, resampler and filter
+    src/cpu/tw2de_native_pose.cpp  # upstream 0.4.0: poses, bone matrices, skinning palettes
+    src/cpu/tw2de_native_visibility.cpp  # upstream 0.4.0: the visibility walks
     src/cpu/tw2de_scene_size.cpp  # TW2 (2026-11-14): the game's 3D scene at another size (sub_82EF0328)
     src/cpu/tw2de_camera_speed.cpp  # TW2 (2026-11-16): the camera's input from the right stick scaled (sub_82E7A208)
     src/cpu/tw2de_job_check.cpp  # TW2 (2026-11-12): diagnostic of the job worker crash (tw2de_diag_jobs)
@@ -223,6 +226,24 @@ if(TW2DE_PORTABLE_FP)
     endforeach()
     message(STATUS "tw2de: TW2DE_PORTABLE_FP: the portable instruction helpers (diagnostic)")
 endif()
+
+# Upstream 0.4.0: prefetch rules (tools/prefetch_ahead.py) and two run-time switches fixed at compile time.
+option(TW2DE_PREFETCH_AHEAD "The prefetch rules in the generated code" ON)
+option(TW2DE_GUEST_ATOMIC_LOCK_SWITCH "Diagnostic: the run-time guest lock mode (tw2de_guest_atomic_lock); OFF: mode 0" OFF)
+option(TW2DE_ATOMIC_LEGACY_BARRIER_SWITCH "Diagnostic: the run-time dmb after the guest's atomic pairs" OFF)
+foreach(_t tw2de tw2de_recomp)
+    if(TARGET ${_t})
+        if(TW2DE_PREFETCH_AHEAD)
+            target_compile_definitions(${_t} PRIVATE TW2DE_PREFETCH_AHEAD=1)
+        endif()
+        if(TW2DE_GUEST_ATOMIC_LOCK_SWITCH)
+            target_compile_definitions(${_t} PRIVATE REX_GUEST_ATOMIC_LOCK_SWITCH=1)
+        endif()
+        if(TW2DE_ATOMIC_LEGACY_BARRIER_SWITCH)
+            target_compile_definitions(${_t} PRIVATE REX_ATOMIC_LEGACY_BARRIER_SWITCH=1)
+        endif()
+    endif()
+endforeach()
 
 target_include_directories(tw2de PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/src/core"
     "${REXSDK_DIR}/thirdparty/stb")  # tw2de (2026-10-25): stb_image for the language pack's glyphs

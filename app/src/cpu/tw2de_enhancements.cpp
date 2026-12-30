@@ -62,7 +62,15 @@ void LogEnhancements() {
   if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[enhancements] cpu {} non-cpu {} verify {}", REXCVAR_GET(tw2de_cpu_enhancements),
               REXCVAR_GET(tw2de_noncpu_enhancements), REXCVAR_GET(tw2de_cpu_verify));
   // tw2de (2026-10-22): before the module launches (OnPostSetup), so no region is open when it changes.
+#if defined(REX_GUEST_ATOMIC_LOCK_SWITCH)
   rex::thread::guest_atomic_lock_mode = REXCVAR_GET(tw2de_guest_atomic_lock);
+#else
+  // tw2de (2026-12-23, upstream 0.4.0): the generated code has mode 0 at compile time (tools/msr_fences.py).
+  rex::thread::guest_atomic_lock_mode = 0;
+  if (REXCVAR_GET(tw2de_guest_atomic_lock) != 0)
+    REXLOG_WARN("[enhancements] tw2de_guest_atomic_lock {} ignored: this build has mode 0 at compile time "
+                "(CMake TW2DE_GUEST_ATOMIC_LOCK_SWITCH)", REXCVAR_GET(tw2de_guest_atomic_lock));
+#endif
   if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[enhancements] guest atomic regions: {}",
               rex::thread::guest_atomic_lock_mode == 0   ? "no lock (tw2de_guest_atomic_lock 0)"
               : rex::thread::guest_atomic_lock_mode == 1 ? "own lock (tw2de_guest_atomic_lock 1)"

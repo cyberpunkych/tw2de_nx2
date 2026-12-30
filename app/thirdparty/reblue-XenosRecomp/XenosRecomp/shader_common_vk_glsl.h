@@ -225,11 +225,27 @@ StackedCoords getStackedCoords(uint t, vec3 uvw, vec3 offset)
     return c;
 }
 
-// Both layers are always sampled: implicit derivatives need uniform control flow.
+// TW2 (2026-12-28, upstream 0.4.0): the nearer layer, and the other one only where it is seen (its weight over 1/512:
+// less than half a step of 8 bits). The derivatives are taken before the branch. The layer count stays the size query:
+// bits 20-25 of the texture word are the dynamic-resolution code here.
 vec4 tfetchStacked(uint t, uint s, vec3 uvw, vec3 offset)
 {
     StackedCoords c = getStackedCoords(t, uvw, offset);
+#ifdef TW2DE_STAGE_PIXEL
+    bool nearSecond = c.weight > 0.5;
+    vec3 nearCoord = vec3(c.coord0.xy, nearSecond ? c.coord1.z : c.coord0.z);
+    float farWeight = nearSecond ? 1.0 - c.weight : c.weight;
+    vec2 dx = dFdx(c.coord0.xy), dy = dFdy(c.coord0.xy);
+    vec4 color = texture(sampler2DArray(g_Texture2DArray[nonuniformEXT(uint(t) & RENUT_DESCRIPTOR_INDEX_MASK)], g_Sampler[nonuniformEXT(uint(s))]), nearCoord);
+    if (farWeight > 1.0 / 512.0)
+    {
+        vec3 farCoord = vec3(c.coord0.xy, nearSecond ? c.coord0.z : c.coord1.z);
+        color = mix(color, textureGrad(sampler2DArray(g_Texture2DArray[nonuniformEXT(uint(t) & RENUT_DESCRIPTOR_INDEX_MASK)], g_Sampler[nonuniformEXT(uint(s))]), farCoord, dx, dy), farWeight);
+    }
+    return color;
+#else
     return mix(texture(sampler2DArray(g_Texture2DArray[nonuniformEXT(uint(t) & RENUT_DESCRIPTOR_INDEX_MASK)], g_Sampler[nonuniformEXT(uint(s))]), c.coord0), texture(sampler2DArray(g_Texture2DArray[nonuniformEXT(uint(t) & RENUT_DESCRIPTOR_INDEX_MASK)], g_Sampler[nonuniformEXT(uint(s))]), c.coord1), c.weight);
+#endif
 }
 
 vec4 tfetchStackedLevel(uint t, uint s, vec3 uvw, vec3 offset, float lod)

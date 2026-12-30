@@ -84,7 +84,7 @@ Game files are not included in the repository or in releases. The NRO needs the 
 
 Settings are saved in `/switch/tw2de_settings.ini`, next to the NRO. Saves and achievements are stored in `/switch/tw2de_nx/User/`. Keep that folder when updating the NRO.
 
-On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode and when docked to a 1080p TV, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). Docked play on this build was confirmed on a console. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
+On Switch 2, the default settings are a 1920x1080 scene, 1920x1080 output in handheld mode and when docked to a 1080p TV, FXAA, bilinear scaling, dynamic resolution off, and a frame interval of 2 (30 FPS). Docked play was confirmed on a console with v0.1.4. Set the frame interval to 1 in the startup menu to allow up to 60 FPS; the actual frame rate depends on the scene.
 
 On Switch 2, the **40 fps (120 Hz)** choice in the same row holds the game to 40 FPS on a 120 Hz display, showing each frame for three refreshes. On a 60 Hz display this choice runs at 30 FPS. At 1920x1080 the game may not hold 40 FPS in every scene, so a lower resolution may be needed. This mode has not been fully tested. If it causes trouble, go back to frame interval 2 (30 FPS).
 
@@ -100,6 +100,20 @@ tw2de_ring_core = 1
 tw2de_background_compile_core = 2
 ```
 
+### Optimizations from upstream 0.4.0
+
+`switch2-v0.1.5` brings selected optimizations from [recomp-nx/tw2de_nx 0.4.0](https://github.com/recomp-nx/tw2de_nx/releases/tag/0.4.0), adapted to Switch 2: native code for audio mixing, animation, and visibility checks, additional optimization passes over the generated code, and cheaper sampling of stacked textures. The first start after updating rebuilds the shader cache and takes longer. The performance gain on Switch 2 has not been measured.
+
+If audio, animation, or object visibility looks wrong, you can turn off the matching group in `/switch/tw2de.toml`:
+
+```toml
+tw2de_native_mix = false         # audio mixing
+tw2de_native_pose = false        # animation
+tw2de_native_visibility = false  # visibility checks
+```
+
+The `switch2-v0.1.5` NRO is 130895989 bytes, SHA-256 `690bc05e4ddef8660918f8db47bbfd187f71961eb76c98084bb8bed5380e8d19`. Details are in section 9 of [PORTING.md](PORTING.md).
+
 Known Switch 2 issues: occasional long frames of about 0.1 s remain. Some textures, including hair, a tent wall, and clothing, show duplicate images. These duplicates are present in the game's source textures.
 
 ### Building for Switch 2
@@ -114,7 +128,7 @@ Use a Switch 2 development environment with libounce, OunceVK, CMake, Ninja, Pyt
 python3 tools/post_codegen_switch.py --gen app/generated/default
 ```
 
-The generated code is derived from the game and must stay local.
+The generated code is derived from the game and must stay local. If you have generated code from an earlier version, run `post_codegen_switch.py` on it again before building.
 
 3. Build the SDK and the Switch 2 NRO:
 

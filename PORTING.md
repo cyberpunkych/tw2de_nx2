@@ -2,7 +2,7 @@
 
 Русская версия: [PORTING.ru.md](PORTING.ru.md)
 
-Standalone note for the repository `cyberpunkych/tw2de_nx2`. It repeats the shared process, so you need no other file. Written on 2026-12-30 from the project notes, then checked against the source at `e98bab1f` and the console logs. The occlusion and scene resolution fixes of `switch2-v0.1.2` were added later the same day. The 40 FPS mode of `switch2-v0.1.3` was added that evening.
+Standalone note for the repository `cyberpunkych/tw2de_nx2`. It repeats the shared process, so you need no other file. Written on 2026-12-30 from the project notes, then checked against the source at `e98bab1f` and the console logs. The occlusion and scene resolution fixes of `switch2-v0.1.2` were added later the same day. The 40 FPS mode of `switch2-v0.1.3` was added that evening. The optimizations taken from upstream 0.4.0 for `switch2-v0.1.5` were added on 2026-12-31.
 
 This is a handoff for an agent that will port a similar game: a static recompilation of an Xbox 360 title, or another large engine with a guest address space and translated shaders. It records what was done, what broke and why, and what is still unknown.
 
@@ -24,6 +24,8 @@ Evidence labels used in this file:
 | Its NRO | `tw2de-switch2.nro`, 134086773 bytes, SHA-256 `27d325ac4e1c9b7018aeb95879874addc03273f1125f12e4b103417bba30c9ec` |
 | Later release | `switch2-v0.1.2`: occlusion queries counted on Vulkan and the scene resolution of the current mode (section 8). Tested on build `ce716196`. The size and SHA-256 of the released NRO are in its release notes. |
 | Later release | `switch2-v0.1.3`: an optional 40 FPS mode for 120 Hz displays (section 9). The default is still 30 FPS. |
+| Later release | `switch2-v0.1.4`: 1920x1080 output when docked to a 1080p TV. |
+| Later release | `switch2-v0.1.5`: selected optimizations from upstream 0.4.0 (section 9). NRO 130895989 bytes, SHA-256 `690bc05e4ddef8660918f8db47bbfd187f71961eb76c98084bb8bed5380e8d19`. |
 | Game version | Xbox 360, Title ID `4E4D0855`, Media ID `6FEB834A`, title update 1. PC files do not work: the byte order differs. |
 | Defaults | Handheld, 1920x1080 scene and output, FXAA, bilinear, 30 FPS cap, dynamic resolution off |
 | Measured speed | 29.82-30.00 FPS on 16 camp walks in a 20-minute run, P99 about 36 ms, 17 walk frames over 50 ms, longest 229.90 ms. Build `0540d182`, before the crash fix. |
@@ -310,7 +312,42 @@ What we tried:
 - A change to the queue lock, and `-O3`: no gain beyond run-to-run spread.
 - A sampler for the main thread was built but never run. An O3 LTO build was never installed.
 
-On 30 December the owner chose to stop performance work. No further work is planned.
+On 30 December the owner chose to stop performance work. No further work is planned. The ready-made optimizations in the next subsection were ported separately on 31 December.
+
+### Optimizations taken from upstream 0.4.0
+
+`switch2-v0.1.5` ports selected optimizations from [recomp-nx/tw2de_nx 0.4.0](https://github.com/recomp-nx/tw2de_nx/releases/tag/0.4.0) (commit `7d542e33`). Upstream reports about 30 % less CPU time for its whole release on the original Switch. The gain on Switch 2 was not measured. At a 1920x1080 scene this port is mostly GPU-limited, so CPU savings may barely show there.
+
+| Change | Where | How to turn it off |
+| --- | --- | --- |
+| Native FMOD mixer: three gain loops, resampler, low-pass filter | `app/src/cpu/tw2de_native_mix.*` | `tw2de_native_mix = false` in `tw2de.toml` |
+| Native poses, bone matrices and skinning palettes (4 functions) | `app/src/cpu/tw2de_native_pose.*` | `tw2de_native_pose = false` |
+| Native visibility walks (2 functions) | `app/src/cpu/tw2de_native_visibility.*` | `tw2de_native_visibility = false` |
+| Second layer of a stacked texture read only when its weight is over 1/512 | `tfetchStacked` in `shader_common_vk_glsl.h` | Revert that function |
+| Inline `memcpy`/`memset` up to 256 bytes (246 more sites) | `tools/inline_memcalls.py` | `RENUT_MEMCALLS_MAX=64` |
+| Unaligned and splat vector loads (234 and 792 sites) | `tools/vec_unaligned_loads.py` | `RENUT_VEC_UNALIGNED=0` |
+| Byte loops (764) | `tools/byte_loops.py` | `TW2DE_BYTE_LOOPS=0` |
+| Interlocked loops (963) | `tools/interlocked.py` | `TW2DE_INTERLOCKED=0` |
+| Prefetch hints (39 sites) | `tools/prefetch_ahead.py`, `app/config/prefetch_ahead.txt` | CMake `-DTW2DE_PREFETCH_AHEAD=OFF` |
+| Guarded direct calls in place of indirect ones (509 sites) | `tools/indirect_calls.py`, `app/indirect_promotions.txt` | Remove the list and generate the code again |
+| Guest lock mode 0 fixed at compile time | `tools/msr_fences.py`, `tw2de_enhancements.cpp` | CMake `-DTW2DE_GUEST_ATOMIC_LOCK_SWITCH=ON` |
+| No run-time test for the legacy atomic barrier | `sdk/include/rex/thread/atomic.h` | CMake `-DTW2DE_ATOMIC_LEGACY_BARRIER_SWITCH=ON` |
+| Fixed flush mode at compile time | `sdk/include/rex/ppc/context.h`, `xthread.cpp` | Compile with `-DREX_FLUSH_MODE_SWITCHABLE` |
+| Cold trap helper, `loop_locals.py` fix | `tools/post_codegen_switch.py` | `-DREX_TRAP_ATTR=` or revert |
+
+The environment variables apply when `python3 tools/post_codegen_switch.py --gen app/generated/default` runs. With the default build, `tw2de_guest_atomic_lock` and `switch_flush_mode_fixed = false` are ignored with a warning in the log.
+
+**Adapting to folded memory.** Upstream code assumes one flat address space. Every guest access in the new code goes through `rex::memory::GuestHookPtr` or `REX_RAW_ADDR`, and store cards stay at `base[ea >> 12]`. Mixer and pose calls that cross a fold boundary, or whose ranges overlap through a mirror, fall back to the original function. The visibility walks translate each access separately and fall back when their arguments cross a boundary. Byte loops use the C++ helpers, because upstream's assembly helpers assume a flat space. In the shader, the layer count is still a size query: upstream packs it into bits 20-25 of the texture word, which hold the dynamic-resolution code here. The shader cache key includes the header's hash, so the first start rebuilds the cache.
+
+**Checks on the PC.** The native functions matched the generated code bit for bit in 3080 cases over 7 guest address regions under qemu. Game constants were filled in from how the code uses them. `sdk/tests/memcalls_test.cpp` (515372 checks) and `tools/prefetch_ahead_test.py` passed. Samples of the rewritten generated code gave the same results as before. The shader header compiled for Vulkan 1.2 and passed `spirv-val`.
+
+**Left out:**
+
+- The render path without the Renut thread and the deko3d changes. Our Vulkan fixes and six-core layout depend on that thread.
+- Upstream's `Output1080pNow`, which allows 1080p only on deko3d.
+- The NRO bootstrapper and 2 MB code blocks, which call `svcMapProcessCodeMemory`, and the 2 MB guest memory alignment written for Switch 1 mapping.
+- The 8-bit post-processing default, upstream PGO data, `inline_leaves.py` and the indirect-call census.
+- `ro_constants`, `ro_constants_cfg` and `dcbt_prefetch`. They need the game executable or a full regeneration, which were not available for this port. The `REX_PREFETCH` macro in `context.h` is unused.
 
 ### Options that do nothing on this Vulkan path
 
@@ -397,7 +434,7 @@ Optional capture tool: [NX2 Capture](https://github.com/cyberpunkych/NX2Capture)
 2. Start from a clean publication tree. Export tracked files only. Leave out game files, dumps, keys, `ounce-devkit`, logs and machine paths.
 3. Search the tree and the NRO for game data: archive magics, executables, and code generated from a game.
 4. Check inherited CI before publishing. Upstream workflows that trigger on `release: published` will start on your release.
-5. Attach the NRO and publish its size and SHA-256. This release attached the NRO, `pipeline_list_release.txt` and `tw2de_variants_release.txt`, with the hashes in the release notes.
+5. Attach the NRO and publish its size and SHA-256. This release attached the NRO, `pipeline_list_release.txt` and `tw2de_variants_release.txt`, with the hashes in the release notes. `switch2-v0.1.5` also attaches `SHA256SUMS`.
 6. Download the published NRO and compare its hash with the file you built. Here they matched.
 7. State what was tested, on which build, and what was not. If the released file differs from the tested file, say so.
 8. Rebuilds are not expected to match byte for byte. Never promise that they do.
@@ -409,6 +446,7 @@ Optional capture tool: [NX2 Capture](https://github.com/cyberpunkych/NX2Capture)
 - The 40 FPS mode of `switch2-v0.1.3` was not fully tested. The same pacing was measured in another port. The release notes say what was run.
 - The cause of the device loss is likely, not proven. See section 8.
 - Docked play was confirmed by the owner on the build released as `switch2-v0.1.4`. In the source, docked Switch 2 output follows the TV: 1920x1080 when the display is 1080p, otherwise 1280x720. Earlier Switch 2 builds sent 1280x720 to the TV.
+- The owner played the build released as `switch2-v0.1.5` and found it fine. Frame times were not compared with `switch2-v0.1.4`, so the speed gain on Switch 2 is unknown.
 - Motion shimmer and FSR 1 against bilinear were not tested.
 - Content beyond the start of act one was not tested on Switch 2.
 - The cause of the remaining long frames is unknown, and no further work on them is planned.
